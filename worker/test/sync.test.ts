@@ -684,6 +684,19 @@ describe("a quiet contributor's rename", () => {
     expect(after.filter((r) => r.github_id !== 900001)).toEqual(before);
     expect(await env.CACHE.get("cache:gen")).not.toBe(generation);
 
+    // Bob's commits carry only his id, so the run that renames him must find
+    // his row by the new login when it re-reads them.
+    currentLogins.set(2002, "bobby");
+    await sweep();
+    expect(
+      (await rows()).results.find((r) => r.github_id === 2002)!.login,
+    ).toBe("bobby");
+    expect(
+      await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM sync_runs WHERE status != 'ok'",
+      ).first(),
+    ).toEqual({ n: 0 });
+
     currentLogins.set(900001, before[0].login);
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     await sweep();

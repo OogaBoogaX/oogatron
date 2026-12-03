@@ -173,6 +173,25 @@ export async function runSync(
       eventsWritten: 0,
     };
 
+    // Before the walks, which leave no budget on a busy run. A failure here is
+    // its own: the run goes on.
+    try {
+      const turn = Math.floor(Date.parse(now) / 60000);
+      if (await refreshOneLogin(ctx, turn)) {
+        ctx.contributorsChanged = 1;
+        // The walks find contributors by login, so they need the new one.
+        ctx.resolver = await ContributorResolver.load(db);
+      }
+    } catch (refresh) {
+      console.error(
+        JSON.stringify({
+          event: "login_refresh_failed",
+          runId,
+          message: refresh instanceof Error ? refresh.message : String(refresh),
+        }),
+      );
+    }
+
     const repos = await activeRepos(ctx);
     const state = await loadSyncState(db);
     kind = isBackfilling(state, repos) ? "backfill" : "incremental";
@@ -239,23 +258,6 @@ export async function runSync(
     } else if (ctx.contributorsChanged) {
       // A renamed or newly seen contributor is in the served stats too.
       await bumpCacheGeneration(env);
-    }
-
-    // Like the check below, a failure here is its own: the run's work is done.
-    if (budget.canAfford(2)) {
-      try {
-        const turn = Math.floor(Date.parse(now) / 60000);
-        if (await refreshOneLogin(ctx, turn)) await bumpCacheGeneration(env);
-      } catch (refresh) {
-        console.error(
-          JSON.stringify({
-            event: "login_refresh_failed",
-            runId,
-            message:
-              refresh instanceof Error ? refresh.message : String(refresh),
-          }),
-        );
-      }
     }
 
     // Once a UTC day, rebuild from all history (a few hundred thousand rows
