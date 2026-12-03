@@ -83,6 +83,14 @@ export class ContributorResolver {
     return r;
   }
 
+  // Every contributor with a GitHub id, as this run leaves them.
+  accounts(): Array<{ githubId: number; login: string }> {
+    return [...this.byGithubId].map(([githubId, known]) => ({
+      githubId,
+      login: known.login,
+    }));
+  }
+
   // Returns the canonical login for the actor and appends any contributor
   // upsert statements needed to `statements`.
   async resolve(
