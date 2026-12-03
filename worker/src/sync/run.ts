@@ -15,6 +15,7 @@ import {
 } from "./comments";
 import { ContributorResolver } from "./identity";
 import { RateLimited } from "./github";
+import { refreshOneLogin } from "./logins";
 import type { RepoRef } from "./types";
 import type { SyncContext } from "./context";
 
@@ -238,6 +239,23 @@ export async function runSync(
     } else if (ctx.contributorsChanged) {
       // A renamed or newly seen contributor is in the served stats too.
       await bumpCacheGeneration(env);
+    }
+
+    // Like the check below, a failure here is its own: the run's work is done.
+    if (budget.canAfford(2)) {
+      try {
+        const turn = Math.floor(Date.parse(now) / 60000);
+        if (await refreshOneLogin(ctx, turn)) await bumpCacheGeneration(env);
+      } catch (refresh) {
+        console.error(
+          JSON.stringify({
+            event: "login_refresh_failed",
+            runId,
+            message:
+              refresh instanceof Error ? refresh.message : String(refresh),
+          }),
+        );
+      }
     }
 
     // Once a UTC day, rebuild from all history (a few hundred thousand rows

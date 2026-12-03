@@ -20,7 +20,23 @@ let orgReposResponse: unknown = orgRepos;
 // run has already committed its commit pages.
 let rateLimitPrs = false;
 
+// GitHub's current login by account id, for the per-run refresh of one
+// account; any other account is gone (404).
+const currentLogins = new Map<number, string>();
+
 function mockGitHub() {
+  fetchMock
+    .get("https://api.github.com")
+    .intercept({ path: /^\/user\/\d+$/, method: "GET" })
+    .reply((opts) => {
+      const id = Number(String(opts.path).split("/")[2]);
+      const login = currentLogins.get(id);
+      return {
+        statusCode: login ? 200 : 404,
+        data: JSON.stringify(login ? { id, login, type: "User" } : {}),
+      };
+    })
+    .persist();
   fetchMock
     .get("https://api.github.com")
     .intercept({ path: "/graphql", method: "POST" })
@@ -636,6 +652,48 @@ describe("bot identity", () => {
 // Regression: a run that committed pages and then hit GitHub's rate limit
 // stopped without rebuilding rollups or moving the cache generation, and the
 // next run's overlap re-read wrote nothing new, so neither did it.
+describe("a quiet contributor's rename", () => {
+  afterEach(() => currentLogins.clear());
+
+  it("reaches the stored login by account id, keeps the row, and refuses a login another row holds", async () => {
+    orgReposResponse = orgRepos;
+    await runSync(env, "admin");
+    const rows = () =>
+      env.DB.prepare(
+        "SELECT id, github_id, login FROM contributors WHERE github_id IS NOT NULL ORDER BY id",
+      ).all<{ id: number; github_id: number; login: string }>();
+    const before = (await rows()).results;
+    // A quiet account: no event in the recorded pages names it.
+    await env.DB.prepare(
+      "INSERT INTO contributors (github_id, login, is_bot) VALUES (900001, 'old-name', 0)",
+    ).run();
+    currentLogins.set(900001, "new-name");
+    const generation = await env.CACHE.get("cache:gen");
+    const sweep = async () => {
+      const start = Date.parse("2027-01-01T00:00:00Z");
+      const resolver = await ContributorResolver.load(env.DB);
+      for (let turn = 0; turn < resolver.accounts().length; turn++) {
+        vi.setSystemTime(start + turn * 60000);
+        await runSync(env, "cron");
+      }
+      vi.useRealTimers();
+    };
+    await sweep();
+    const after = (await rows()).results;
+    expect(after.find((r) => r.github_id === 900001)!.login).toBe("new-name");
+    expect(after.filter((r) => r.github_id !== 900001)).toEqual(before);
+    expect(await env.CACHE.get("cache:gen")).not.toBe(generation);
+
+    currentLogins.set(900001, before[0].login);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    await sweep();
+    expect(
+      (await rows()).results.find((r) => r.github_id === 900001)!.login,
+    ).toBe("new-name");
+    expect(logged.mock.calls.flat().join()).toContain("login_refresh_failed");
+  });
+});
+
 describe("a run stopped by GitHub's rate limit", () => {
   it("rebuilds the rollups and moves the cache generation for the pages it committed", async () => {
     orgReposResponse = orgRepos;
