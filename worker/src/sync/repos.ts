@@ -99,8 +99,8 @@ export async function activeRepos(ctx: SyncContext): Promise<RepoRef[]> {
       "SELECT name, default_branch FROM repos WHERE is_active = 1 ORDER BY name",
     )
     .all<{ name: string; default_branch: string }>();
-  return rows.results.map((r) => ({
-    name: r.name,
-    defaultBranch: r.default_branch,
-  }));
+  // A row kept active from before its repository was excluded is never walked.
+  return rows.results
+    .filter((r) => !EXCLUDED_REPOS.includes(r.name))
+    .map((r) => ({ name: r.name, defaultBranch: r.default_branch }));
 }

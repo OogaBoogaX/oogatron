@@ -139,7 +139,7 @@ CREATE TABLE repos (                      -- discovered org repos (discovery cac
   `POST /admin/backfill`).
 - **Repos:** discovered from the **OogaBoogaX org** (public, non-fork,
   non-archived; `EXCLUDED_REPOS` in config opts specific repos out — oogatron
-  itself is excluded). Discovery is TTL-gated (~hourly, `REPO_DISCOVERY_TTL_MINUTES`) and cached in the
+  itself is excluded, and so is entropylab-preview, entropylab's preview builds). Discovery is TTL-gated (~hourly, `REPO_DISCOVERY_TTL_MINUTES`) and cached in the
   `repos` table with each repo's default branch. Sync loops repos in
   round-robin order resumed from the `'*'/'rotation'` pointer, so one repo's
   backfill can't starve the others.
