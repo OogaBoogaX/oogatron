@@ -2,6 +2,9 @@ import { env, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { EXCLUDED_REPOS } from "../src/config";
 import { recomputeRollups } from "../src/db/rollups";
+import { Budget } from "../src/sync/budget";
+import type { SyncContext } from "../src/sync/context";
+import { activeRepos } from "../src/sync/repos";
 
 describe("entropylab-preview folded into entropylab", () => {
   it("moves its history and counts, once each, and tracks it no more", async () => {
@@ -74,5 +77,16 @@ describe("entropylab-preview folded into entropylab", () => {
     await expect(event("entropylab-preview", "late", 2).run()).rejects.toThrow(
       "untracked repository",
     );
+
+    // The Worker before this one could list it as active again, just checked.
+    await env.DB.prepare("UPDATE repos SET is_active = 1, last_checked_at = ?")
+      .bind(new Date().toISOString())
+      .run();
+    const ctx = {
+      env,
+      db: env.DB,
+      budget: new Budget(),
+    } as unknown as SyncContext;
+    expect((await activeRepos(ctx)).map((r) => r.name)).toEqual(["entropylab"]);
   });
 });
