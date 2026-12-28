@@ -23,6 +23,7 @@ export async function githubGraphQL(
   budget: Budget,
   query: string,
   variables: Record<string, unknown>,
+  options?: { signal?: AbortSignal; requireComplete?: boolean },
 ): Promise<GqlResult> {
   let attempt = 0;
   for (;;) {
@@ -35,7 +36,7 @@ export async function githubGraphQL(
         "user-agent": "oogatron",
       },
       body: JSON.stringify({ query, variables }),
-      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+      signal: options?.signal ?? AbortSignal.timeout(GITHUB_TIMEOUT_MS),
     });
 
     if (res.status === 403 || res.status === 429) {
@@ -57,6 +58,7 @@ export async function githubGraphQL(
       if (body.errors.some((e) => e.type === "RATE_LIMITED")) {
         throw new RateLimited(body.errors[0].message);
       }
+      if (options?.requireComplete) throw new Error("Incomplete GitHub page");
       // GitHub returns partial data alongside INTERNAL/NOT_FOUND errors for
       // individual nodes it cannot resolve (e.g. entropylab PR #12 is a ghost
       // record: counted by the connection but unresolvable even via REST).
@@ -79,6 +81,7 @@ export async function githubGraphQL(
     if (!body.data) throw new Error("GitHub GraphQL: empty data");
 
     const rl = body.data["rateLimit"] as { remaining: number } | undefined;
+    if (rl) budget.rateRemaining = rl.remaining;
     return { data: body.data, rateRemaining: rl?.remaining ?? Infinity };
   }
 }

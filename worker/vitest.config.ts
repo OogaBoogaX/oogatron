@@ -14,6 +14,7 @@ export default defineWorkersConfig(async () => ({
             TEST_MIGRATIONS: await readD1Migrations("./migrations"),
             GITHUB_TOKEN: "test-github-token",
             ADMIN_TOKEN: "test-admin-token",
+            OBL_FORK_ACTIVITY: "0",
           },
         },
       },

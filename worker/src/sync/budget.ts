@@ -6,6 +6,7 @@
 // so the max sits two lower than it originally did.
 export class Budget {
   private used = 0;
+  rateRemaining = Infinity;
 
   constructor(private readonly max = 40) {}
 
