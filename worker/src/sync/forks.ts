@@ -16,31 +16,8 @@ query OblForks($owner: String!, $name: String!, $after: String) {
           orderBy: { field: PUSHED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        id pushedAt isArchived
+        id databaseId pushedAt isArchived
         owner { ... on User { id databaseId } }
-      }
-    }
-  }
-  rateLimit { remaining }
-}`;
-
-// Query by id so renames are harmless. An upstream sync or another author
-// may sit above the owner's work. Ask for their history on every branch,
-// including the default branch, and skip merge commits made by syncing.
-const BRANCHES = `
-query OblForkBranches($fork: ID!, $owner: ID!, $after: String, $since: GitTimestamp!) {
-  node(id: $fork) {
-    ... on Repository {
-      visibility parent { id } owner { id }
-      refs(refPrefix: "refs/heads/", first: 25, after: $after) {
-        pageInfo { hasNextPage endCursor }
-        nodes {
-          target { ... on Commit {
-            history(first: 10, author: { id: $owner }, since: $since) {
-              nodes { oid committedDate author { user { id } } parents(first: 1) { totalCount } }
-            }
-          } }
-        }
       }
     }
   }
@@ -53,29 +30,181 @@ interface Page<T> {
 }
 interface Fork {
   id: string;
+  databaseId: number;
   pushedAt: string | null;
   isArchived: boolean;
   owner: { id: string; databaseId?: number };
-}
-interface Branch {
-  target: {
-    history: {
-      nodes: Array<{
-        oid: string;
-        committedDate: string;
-        author: { user: { id: string } | null } | null;
-        parents: { totalCount: number };
-      } | null>;
-    };
-  };
 }
 interface Scan {
   github_id: number;
   fork_id: string | null;
   pushed_at: string | null;
-  refs_after: string | null;
+  fingerprints: string | null;
   checked_at: string | null;
-  last_commit_at: string | null;
+}
+
+// Repository.pushedAt can move on a deletion, a sync or a later unrelated
+// push. Only repository activity ties a particular ref update to its time.
+interface Activity {
+  id: number;
+  ref: string;
+  activity_type: string;
+  timestamp: string;
+  before: string;
+  after: string;
+  actor: { id: number } | null;
+}
+
+interface Commit {
+  oid: string;
+  author: { user: { id: string } | null } | null;
+  parents: { totalCount: number };
+}
+
+type Options = { signal: AbortSignal; requireComplete: true };
+const ZERO = "0".repeat(40);
+const UPDATES = new Set(["branch_creation", "push", "force_push"]);
+const MAX_SEEN = 1000;
+
+// Remember repeat commits even when their first push falls off GitHub's
+// activity page. The private marker is specific to this owner and commit.
+async function fingerprint(owner: string, oid: string) {
+  const bytes = new TextEncoder().encode(owner + ":" + oid);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return btoa(String.fromCharCode(...new Uint8Array(digest, 0, 16)));
+}
+
+async function readPushes(
+  env: Env,
+  budget: Budget,
+  options: Options,
+  upstream: string,
+  fork: Fork,
+  scan: Scan,
+  oldest: number,
+  now: number,
+) {
+  budget.spend();
+  const res = await fetch(
+    `https://api.github.com/repositories/${fork.databaseId}/activity?per_page=100`,
+    {
+      headers: {
+        authorization: `bearer ${env.GITHUB_TOKEN}`,
+        accept: "application/vnd.github+json",
+        "user-agent": "oogatron",
+      },
+      signal: options.signal,
+    },
+  );
+  if (!res.ok) {
+    await res.body?.cancel();
+    if (res.status === 403 || res.status === 429)
+      throw new RateLimited("GitHub activity limit");
+    throw new Error("GitHub activity unavailable");
+  }
+  const activities = await res.json<Activity[]>();
+  const updates = activities
+    .filter(
+      (a) => a.ref?.startsWith("refs/heads/") && Date.parse(a.timestamp) <= now,
+    )
+    .sort(
+      (a, b) =>
+        Date.parse(a.timestamp) - Date.parse(b.timestamp) || a.id - b.id,
+    );
+  const seen = new Map<string, number>(JSON.parse(scan.fingerprints ?? "[]"));
+  for (const [key, time] of seen) if (time < oldest) seen.delete(key);
+  // Overlap the last reading in case two ref updates shared a second.
+  // On upgrade the old commit-time scanner has no fingerprints. Replay
+  // recent updates once, even if the fork hasn't changed since then.
+  const since =
+    scan.fork_id === fork.id && scan.fingerprints && scan.pushed_at
+      ? Math.max(oldest, Date.parse(scan.pushed_at) - 60000)
+      : oldest;
+
+  // Ask about the exact heads GitHub recorded, even if the branch has
+  // since moved. Compare the owner's history on either side of an update
+  // so another author's work atop their older commit cannot wake them.
+  const ids = new Map<string, string>();
+  for (const a of updates) {
+    if (Date.parse(a.timestamp) < since) continue;
+    for (const oid of [a.before, a.after]) {
+      if (oid !== ZERO && !ids.has(oid)) ids.set(oid, "c" + ids.size);
+    }
+  }
+  const candidates: { oid: string; at: string }[] = [];
+  if (ids.size) {
+    const fields = [...ids].map(([oid, alias]) => {
+      if (!/^[0-9a-f]{40}$/.test(oid))
+        throw new Error("Invalid activity commit");
+      return `${alias}: object(oid: "${oid}") { ... on Commit { ...OwnerHistory } }`;
+    });
+    const query = `
+      query OblForkPushes($fork: ID!, $owner: ID!) {
+        node(id: $fork) { ... on Repository {
+          visibility parent { id } owner { id }
+          ${fields.join("\n")}
+        } }
+        rateLimit { remaining }
+      }
+      fragment OwnerHistory on Commit {
+        history(first: 10, author: { id: $owner }) {
+          nodes { oid author { user { id } } parents(first: 1) { totalCount } }
+        }
+      }`;
+    const { data } = await githubGraphQL(
+      env,
+      budget,
+      query,
+      { fork: fork.id, owner: fork.owner.id },
+      options,
+    );
+    const repo = data.node as
+      | ({
+          visibility: string;
+          parent: { id: string } | null;
+          owner: { id: string };
+        } & Record<string, { history: { nodes: Commit[] } } | null>)
+      | null;
+    if (
+      repo?.visibility !== "PUBLIC" ||
+      repo.parent?.id !== upstream ||
+      repo.owner.id !== fork.owner.id
+    )
+      throw new Error("Fork changed during scan");
+    const history = (oid: string) => {
+      if (oid === ZERO) return [];
+      const head = repo[ids.get(oid)!];
+      if (!head) throw new Error("Incomplete fork history");
+      return head.history.nodes;
+    };
+    const known = new Set<string>();
+    for (const a of updates) {
+      const time = Date.parse(a.timestamp);
+      if (time < since) {
+        known.add(a.before);
+        known.add(a.after);
+        continue;
+      }
+      for (const c of history(a.before)) known.add(c.oid);
+      if (known.has(a.after)) continue;
+      for (const c of history(a.after)) {
+        if (known.has(c.oid)) continue;
+        known.add(c.oid);
+        if (c.author?.user?.id !== fork.owner.id || c.parents.totalCount > 1)
+          continue;
+        const key = await fingerprint(fork.owner.id, c.oid);
+        if (seen.has(key)) continue;
+        seen.set(key, time);
+        if (a.actor?.id === scan.github_id && UPDATES.has(a.activity_type)) {
+          candidates.push({ oid: c.oid, at: new Date(time).toISOString() });
+        }
+      }
+    }
+  }
+  return {
+    candidates,
+    fingerprints: JSON.stringify([...seen].slice(-MAX_SEEN)),
+  };
 }
 
 export async function syncForks(
@@ -88,7 +217,10 @@ export async function syncForks(
   const timeNow = Date.parse(now),
     oldest = timeNow - WINDOW;
   const cutoff = new Date(oldest).toISOString();
-  const options = { signal: AbortSignal.timeout(8000), requireComplete: true };
+  const options: Options = {
+    signal: AbortSignal.timeout(8000),
+    requireComplete: true,
+  };
   const after = state.get(stateKey(OBL, "forks")) ?? null;
   const { data } = await githubGraphQL(
     env,
@@ -107,7 +239,12 @@ export async function syncForks(
   // after this run started, leave it pending instead of marking an unseen
   // commit as already read while rejecting future timestamps.
   const candidates = nodes.filter((fork): fork is Fork => {
-    if (!fork?.pushedAt || fork.isArchived || !fork.owner.databaseId)
+    if (
+      !fork?.databaseId ||
+      !fork.pushedAt ||
+      fork.isArchived ||
+      !fork.owner.databaseId
+    )
       return false;
     const pushed = Date.parse(fork.pushedAt);
     return pushed >= oldest && pushed <= timeNow;
@@ -115,7 +252,7 @@ export async function syncForks(
   budget.spend();
   const rows = await db
     .prepare(
-      `SELECT c.github_id, f.fork_id, f.pushed_at, f.refs_after, f.checked_at, f.last_commit_at
+      `SELECT c.github_id, f.fork_id, f.pushed_at, f.fingerprints, f.checked_at
      FROM contributors c LEFT JOIN obl_fork_activity f ON f.github_id = c.github_id
      WHERE c.github_id IN (SELECT value FROM json_each(?)) AND c.is_bot = 0`,
     )
@@ -128,17 +265,19 @@ export async function syncForks(
     if (!scan) continue;
     if (
       scan.fork_id === fork.id &&
-      !scan.refs_after &&
-      scan.pushed_at === fork.pushedAt
+      scan.fingerprints !== null &&
+      scan.pushed_at === fork.pushedAt &&
+      // Allow one follow-up read if the activity list was still catching up.
+      Date.parse(scan.checked_at!) >= Date.parse(fork.pushedAt!) + 60000
     )
       continue;
     pending.push({ fork, scan });
   }
-  // Take turns even if someone pushes every minute or has hundreds of refs.
-  // For a cold start, GitHub already put the most recent pushes first.
-  pending.sort((a, b) =>
-    (a.scan.checked_at ?? "").localeCompare(b.scan.checked_at ?? ""),
-  );
+  // Take turns even if someone pushes every minute. For the one-time
+  // transition, start with GitHub's most recent pushes, just as on cold start.
+  const priority = (scan: Scan) =>
+    scan.fingerprints === null && scan.pushed_at ? "" : (scan.checked_at ?? "");
+  pending.sort((a, b) => priority(a.scan).localeCompare(priority(b.scan)));
   const writes: D1PreparedStatement[] = [];
   const next = pageInfo.hasNextPage ? pageInfo.endCursor : null;
   if (next !== after) writes.push(syncStateUpsert(db, OBL, "forks", next));
@@ -148,101 +287,61 @@ export async function syncForks(
       .bind(cutoff),
   );
   for (const { fork, scan } of pending) {
-    // Leave room for a GitHub retry and the single D1 batch.
-    if (!budget.canAfford(3) || budget.rateRemaining <= 500) break;
-    const cursor = scan.fork_id === fork.id ? scan.refs_after : null;
-    const since =
-      scan.last_commit_at && scan.last_commit_at > cutoff
-        ? scan.last_commit_at
-        : cutoff;
+    // Leave room for activity, a GraphQL read with one retry and the D1 batch.
+    if (!budget.canAfford(4) || budget.rateRemaining <= 500) break;
     let page;
     try {
-      page = await githubGraphQL(
+      page = await readPushes(
         env,
         budget,
-        BRANCHES,
-        {
-          fork: fork.id,
-          owner: fork.owner.id,
-          after: cursor,
-          since,
-        },
         options,
+        root.id,
+        fork,
+        scan,
+        oldest,
+        timeNow,
       );
     } catch (error) {
-      // Keep any completed pages. A slow fork yields its turn but stays
-      // pending with the last good cursor and timestamp.
+      // A slow fork yields its turn but keeps its previous good reading.
       console.warn(JSON.stringify({ event: "fork_page_failed" }));
       if (error instanceof RateLimited) break;
       writes.push(
         db
           .prepare(
             `INSERT INTO obl_fork_activity (github_id, fork_id, pushed_at, checked_at)
-         VALUES (?, ?, '', ?) ON CONFLICT(github_id) DO UPDATE SET checked_at=excluded.checked_at`,
+         VALUES (?, ?, '', ?) ON CONFLICT(github_id) DO UPDATE SET
+         checked_at=excluded.checked_at,pushed_at=''`,
           )
           .bind(scan.github_id, fork.id, now),
       );
-      if (options.signal.aborted) break;
-      continue;
+      break;
     }
-    const repo = page.data.node as {
-      visibility: string;
-      parent: { id: string } | null;
-      owner: { id: string };
-      refs: Page<Branch>;
-    } | null;
-    if (
-      repo?.visibility !== "PUBLIC" ||
-      repo.parent?.id !== root.id ||
-      repo.owner.id !== fork.owner.id
-    )
-      continue;
-    let newest = Date.parse(since);
-    let oid: string | null = null;
-    for (const ref of repo.refs.nodes) {
-      for (const commit of ref?.target?.history?.nodes ?? []) {
-        if (
-          commit?.author?.user?.id !== fork.owner.id ||
-          commit.parents.totalCount > 1
-        )
-          continue;
-        const time = Date.parse(commit.committedDate);
-        if (time > newest && time <= timeNow) {
-          newest = time;
-          oid = commit.oid;
-        }
-      }
-    }
-    // Pin the original watermark through pagination. A concurrent push
-    // schedules another pass, even on a branch we have already read.
-    const info = repo.refs.pageInfo;
     writes.push(
       db
         .prepare(
-          `INSERT INTO obl_fork_activity (github_id, fork_id, pushed_at, refs_after, checked_at, last_commit_at)
-       VALUES (?, ?, ?, ?, ?, NULL)
-       ON CONFLICT(github_id) DO UPDATE SET fork_id=excluded.fork_id, pushed_at=excluded.pushed_at,
-         refs_after=excluded.refs_after, checked_at=excluded.checked_at`,
+          `INSERT INTO obl_fork_activity (github_id,fork_id,pushed_at,checked_at,fingerprints)
+         VALUES (?,?,?,?,?)
+         ON CONFLICT(github_id) DO UPDATE SET fork_id=excluded.fork_id,
+           pushed_at=excluded.pushed_at,checked_at=excluded.checked_at,
+           fingerprints=excluded.fingerprints,refs_after=NULL`,
         )
-        .bind(
-          scan.github_id,
-          fork.id,
-          cursor ? scan.pushed_at : fork.pushedAt,
-          info.hasNextPage ? info.endCursor : null,
-          now,
-        ),
+        .bind(scan.github_id, fork.id, fork.pushedAt, now, page.fingerprints),
     );
-    if (oid) {
-      // A branch copied from rock or an already tracked PR adds nothing.
+    if (page.candidates.length) {
+      // Only newly introduced work absent from upstream can move the clock.
       writes.push(
         db
           .prepare(
-            `UPDATE obl_fork_activity SET last_commit_at = ?1
-         WHERE github_id = ?2 AND COALESCE(last_commit_at, '') < ?1
-         AND NOT EXISTS (SELECT 1 FROM activity_events WHERE repo = ?3 AND external_id = ?4)
-         RETURNING last_commit_at`,
+            `WITH eligible AS (
+          SELECT MAX(json_extract(value,'$.at')) AS stamp FROM json_each(?1) p
+          WHERE NOT EXISTS (SELECT 1 FROM activity_events WHERE repo=?2
+            AND external_id=json_extract(p.value,'$.oid'))
+         )
+         UPDATE obl_fork_activity SET last_push_at=(SELECT stamp FROM eligible), last_commit_at=NULL
+         WHERE github_id=?3 AND COALESCE(last_push_at,last_commit_at,'') < (SELECT stamp FROM eligible)
+         RETURNING last_push_at`,
           )
-          .bind(new Date(newest).toISOString(), scan.github_id, OBL, oid),
+          .bind(JSON.stringify(page.candidates), OBL, scan.github_id),
       );
     }
   }
@@ -256,9 +355,9 @@ export async function syncForks(
 export async function forkActivity(db: D1Database) {
   const result = await db
     .prepare(
-      `SELECT c.login, f.last_commit_at AS last_seen_at
+      `SELECT c.login, COALESCE(f.last_push_at, f.last_commit_at) AS last_seen_at
      FROM obl_fork_activity f JOIN contributors c ON c.github_id = f.github_id
-     WHERE c.is_bot = 0 AND f.last_commit_at >= ? ORDER BY c.login`,
+     WHERE c.is_bot = 0 AND COALESCE(f.last_push_at, f.last_commit_at) >= ? ORDER BY c.login`,
     )
     .bind(new Date(Date.now() - WINDOW).toISOString())
     .all();

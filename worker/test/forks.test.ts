@@ -34,10 +34,30 @@ const commit = (
   parents: { totalCount: parents },
 });
 const end = { hasNextPage: false, endCursor: null };
-let pushedAt: string, remaining: number, fail: boolean;
-let pages: ReturnType<typeof commit>[][],
-  queries: string[],
-  cursors: (string | null)[];
+const zero = "0".repeat(40);
+const push = (
+  after: string,
+  timestamp: string,
+  before = zero,
+  activity_type = before === zero ? "branch_creation" : "push",
+  actor = 1001,
+) => ({
+  id: ++sequence,
+  ref: "refs/heads/topic",
+  actor: { id: actor },
+  timestamp,
+  before,
+  after,
+  activity_type,
+});
+let pushedAt: string,
+  remaining: number,
+  fail: boolean,
+  failActivity: boolean,
+  sequence: number;
+let events: ReturnType<typeof push>[],
+  histories: Record<string, ReturnType<typeof commit>[]>,
+  queries: string[];
 let currentCommits: typeof commits;
 beforeAll(() => {
   fetchMock.activate();
@@ -46,6 +66,19 @@ beforeAll(() => {
   api
     .intercept({ path: /^\/user\/\d+$/, method: "GET" })
     .reply(404, "")
+    .persist();
+  api
+    .intercept({
+      path: "/repositories/42/activity?per_page=100",
+      method: "GET",
+    })
+    .reply(() => {
+      queries.push("activity");
+      return {
+        statusCode: failActivity ? 503 : 200,
+        data: JSON.stringify(events),
+      };
+    })
     .persist();
   api
     .intercept({ path: "/graphql", method: "POST" })
@@ -62,6 +95,7 @@ beforeAll(() => {
           return { errors: [{ type: "RATE_LIMITED", message: "limited" }] };
         const fork = {
           id: "renamed",
+          databaseId: 42,
           pushedAt,
           owner: { id: "alice", databaseId: 1001 },
         };
@@ -85,11 +119,15 @@ beforeAll(() => {
           },
         };
       }
-      if (op === "OblForkBranches") {
-        cursors.push(variables.after);
-        const i = variables.after ? 1 : 0;
-        const pageInfo =
-          i + 1 < pages.length ? { hasNextPage: true, endCursor: "more" } : end;
+      if (op === "OblForkPushes") {
+        const heads = Object.fromEntries(
+          [...query.matchAll(/(c\d+): object\(oid: "([0-9a-f]+)"\)/g)].map(
+            ([, alias, oid]) => [
+              alias,
+              histories[oid] ? { history: { nodes: histories[oid] } } : null,
+            ],
+          ),
+        );
         return {
           data: {
             rateLimit: { remaining },
@@ -97,13 +135,7 @@ beforeAll(() => {
               visibility: "PUBLIC",
               parent: { id: "upstream" },
               owner: { id: "alice" },
-              refs: {
-                pageInfo,
-                nodes: [
-                  { target: { history: { nodes: [] } } },
-                  { target: { history: { nodes: pages[i] } } },
-                ],
-              },
+              ...heads,
             },
           },
         };
@@ -115,12 +147,15 @@ beforeAll(() => {
 
 beforeEach(async () => {
   queries = [];
-  cursors = [];
+  sequence = 0;
+  events = [];
+  histories = {};
+  failActivity = false;
   remaining = 4900;
   fail = false;
-  pushedAt = ago(1);
+  pushedAt = ago(3);
   currentCommits = structuredClone(commits);
-  pages = [[]];
+
   await env.DB.prepare(
     "INSERT INTO repos VALUES ('oogaboogaland', 'rock', 1, ?, ?)",
   )
@@ -137,42 +172,41 @@ afterEach(() => {
   fetchMock.assertNoPendingInterceptors();
 });
 
-it("wakes only the owner on a later branch page, with identical boards, counts and membership through a retry and merge", async () => {
+it("starts the hour on the first branch push of an old commit and leaves all counts alone until merge", async () => {
   const before = await stats(env);
-  const own = commit("new-patch", ago(9));
-  pages = [
-    [
-      commit("sync", ago(3), "alice", 2),
-      commit("other", ago(2), "other"),
-      commit("future", ago(-5)),
-    ],
-    [own],
-  ];
+  const own = commit("1".repeat(40), ago(60 * 24 * 45));
+  const first = push(own.oid, pushedAt);
+  events = [first];
+  histories[own.oid] = [own];
+  const generation = await env.CACHE.get("cache:gen");
   expect((await runSync(enabled(), "cron")).budgetSpent).toBeLessThanOrEqual(
     40,
   );
-  expect(await stats()).toEqual({ ...before, obl_fork_activity: [] });
-  const generation = await env.CACHE.get("cache:gen");
-  await runSync(enabled(), "cron");
-  expect(cursors).toEqual([null, "more"]);
   expect(await env.CACHE.get("cache:gen")).not.toBe(generation);
   const after = {
     ...before,
-    obl_fork_activity: [{ login: "alice", last_seen_at: own.committedDate }],
+    obl_fork_activity: [{ login: "alice", last_seen_at: first.timestamp }],
   };
   expect(await stats()).toEqual(after);
   expect(await stats(env)).toEqual(before);
   await runSync(enabled(), "cron");
-  expect(cursors).toHaveLength(2);
-  pushedAt = ago(0);
-  pages = [[own]];
+  expect(queries.filter((q) => q === "activity")).toHaveLength(1);
+  // Even when the original event has left the activity page, copying
+  // its head to a different branch must not start another hour.
+  pushedAt = ago(1);
+  events = [{ ...push(own.oid, pushedAt), ref: "refs/heads/duplicate" }];
   await runSync(enabled(), "cron");
   expect(await stats()).toEqual(after);
   expect(
     await env.DB.prepare(
-      "SELECT COUNT(*) FROM activity_events WHERE external_id = 'new-patch'",
-    ).first("COUNT(*)"),
+      "SELECT COUNT(*) FROM activity_events WHERE external_id=?",
+    )
+      .bind(own.oid)
+      .first("COUNT(*)"),
   ).toBe(0);
+  const row = await env.DB.prepare("SELECT * FROM obl_fork_activity").first();
+  expect(JSON.stringify(row)).not.toContain(own.oid);
+  expect(JSON.stringify(row)).not.toContain("refs/heads");
   // The very same SHA arriving on rock takes exactly its normal credit.
   const history = currentCommits.data.repository.ref.target.history.nodes;
   history.push({
@@ -188,20 +222,22 @@ it("wakes only the owner on a later branch page, with identical boards, counts a
 
 it("ignores a copied upstream SHA, leaves headroom for org work and preserves the last good reading on failure", async () => {
   const upstream = currentCommits.data.repository.ref.target.history.nodes[0];
-  pages = [[commit(upstream.oid, ago(5))]];
+  events = [push(upstream.oid, pushedAt)];
+  histories[upstream.oid] = [commit(upstream.oid, ago(5))];
   remaining = 100;
   await runSync(enabled(), "cron");
-  expect(cursors).toEqual([]);
+  expect(queries).not.toContain("activity");
   remaining = 4000;
   await runSync(enabled(), "cron");
   expect((await stats()).obl_fork_activity).toEqual([]);
-  const own = commit("local", ago(4));
+  const own = commit("2".repeat(40), ago(4));
   pushedAt = ago(0);
-  pages = [[own]];
+  events.unshift(push(own.oid, pushedAt, upstream.oid));
+  histories[own.oid] = [own];
   await runSync(enabled(), "cron");
   const before = await stats();
   expect(before.obl_fork_activity).toEqual([
-    { login: "alice", last_seen_at: own.committedDate },
+    { login: "alice", last_seen_at: pushedAt },
   ]);
   fail = true;
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -211,4 +247,101 @@ it("ignores a copied upstream SHA, leaves headroom for org work and preserves th
     expect.stringContaining("fork_sync_failed"),
   );
   expect(await stats()).toEqual(before);
+});
+
+it("uses the right push across branches, later syncs, foreign work, deletions and copies in one poll", async () => {
+  const base = commit("3".repeat(40), ago(600));
+  const own = commit("4".repeat(40), ago(700));
+  const other = commit("5".repeat(40), ago(5), "other");
+  const merge = commit("6".repeat(40), ago(4), "alice", 2);
+  const foreign = commit("7".repeat(40), ago(4));
+  const first = push(own.oid, ago(30), base.oid);
+  events = [
+    push(zero, pushedAt, merge.oid, "branch_deletion"),
+    push(own.oid, ago(4)),
+    push(merge.oid, ago(5), other.oid),
+    push(other.oid, ago(6), own.oid),
+    push(foreign.oid, ago(7), zero, "branch_creation", 7654321),
+    push("8".repeat(40), ago(-1)),
+    { ...push("9".repeat(40), ago(8)), ref: "refs/tags/release" },
+    first,
+  ];
+  histories = {
+    [own.oid]: [own, base],
+    [base.oid]: [base],
+    [foreign.oid]: [foreign],
+    [merge.oid]: [merge, own],
+    [other.oid]: [other, own],
+  };
+  await runSync(enabled(), "cron");
+  expect((await stats()).obl_fork_activity).toEqual([
+    { login: "alice", last_seen_at: first.timestamp },
+  ]);
+  // A later push of work committed even earlier still starts a fresh hour.
+  const next = commit("a".repeat(40), ago(2000));
+  histories[next.oid] = [next, own];
+  pushedAt = ago(1);
+  events.unshift(push(next.oid, pushedAt, own.oid, "force_push"));
+  await runSync(enabled(), "cron");
+  expect((await stats()).obl_fork_activity).toEqual([
+    { login: "alice", last_seen_at: pushedAt },
+  ]);
+});
+
+it("revisits a legacy scan, preserving its reading through API failures and expiring from push time", async () => {
+  const old = ago(120);
+  await env.DB.prepare(
+    "INSERT INTO obl_fork_activity (github_id,fork_id,pushed_at,checked_at,last_commit_at) VALUES(1001,'renamed',?,?,?)",
+  )
+    .bind(pushedAt, old, old)
+    .run();
+  const own = commit("b".repeat(40), old);
+  events = [push(own.oid, pushedAt)];
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  failActivity = true;
+  await runSync(enabled(), "cron");
+  failActivity = false;
+  await runSync(enabled(), "cron");
+  expect(warn).toHaveBeenCalledTimes(2);
+  expect((await stats()).obl_fork_activity).toEqual([
+    { login: "alice", last_seen_at: old },
+  ]);
+  histories[own.oid] = [own];
+  await runSync(enabled(), "cron");
+  expect((await stats()).obl_fork_activity).toEqual([
+    { login: "alice", last_seen_at: pushedAt },
+  ]);
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31 * 86400000);
+  const { forkActivity } = await import("../src/sync/forks");
+  expect(await forkActivity(env.DB)).toEqual([]);
+});
+
+it("does not wake the owner for an unchanged base, a sync merge or another pusher", async () => {
+  const base = commit("c".repeat(40), ago(180));
+  const sync = commit("d".repeat(40), ago(90), "alice", 2);
+  const byOther = commit("e".repeat(40), ago(30));
+  histories = {
+    [base.oid]: [base],
+    [sync.oid]: [sync, base],
+    [byOther.oid]: [byOther, sync, base],
+  };
+  events = [
+    push(byOther.oid, pushedAt, sync.oid, "push", 6789),
+    push(sync.oid, ago(5), base.oid),
+  ];
+  await runSync(enabled(), "cron");
+  expect((await stats()).obl_fork_activity).toEqual([]);
+});
+
+it("recovers a push that reached repository activity after the first poll", async () => {
+  const own = commit("f".repeat(40), ago(360));
+  pushedAt = ago(0);
+  await runSync(enabled(), "cron");
+  expect((await stats()).obl_fork_activity).toEqual([]);
+  histories[own.oid] = [own];
+  events = [push(own.oid, pushedAt)];
+  await runSync(enabled(), "cron");
+  expect((await stats()).obl_fork_activity).toEqual([
+    { login: "alice", last_seen_at: pushedAt },
+  ]);
 });

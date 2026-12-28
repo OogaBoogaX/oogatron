@@ -112,20 +112,28 @@ for clanking and routes the work to OBL. A contributor can work on a fork
 without appearing among OBL's upstream contributors. The event store,
 onboarding, tally, ticker and leaderboards keep their existing inputs.
 
-After the normal cron walks, the Worker checks a page of OBL's direct public
-forks by GitHub ID. A change in push time schedules a read of every branch,
-25 at a time. Each branch supplies up to ten recent commits attributed to
-the fork owner. The Worker checks the linked author ID, skips merges and
-already tracked SHAs and uses the newest commit time within 30 days.
-An unchanged fork costs no branch requests. Up to six of the 40 budgeted
-subrequests cover this work, retries included. Fork reads stop near the
-GitHub rate limit. A failed read keeps the previous timestamp.
+The [clanking hour](https://github.com/OogaBoogaX/oogaboogaland/issues/2000)
+starts when GitHub first receives new work pushed by its author. Local commit
+dates and poll times do not set it. This includes the first push to a new
+branch. Syncs, tags, deletions and repeat commits do not earn another hour.
 
-Migration `0015_obl_fork_activity.sql` stores one row per known human
-account with the repository ID, push and scan times, branch cursor and
-latest qualifying commit time. The scanner drops rows idle for 30 days.
-It stores no branch names, messages, SHAs or emails. The island can keep
-the public time in a baked snapshot.
+After the normal cron walks, Oogatron checks a page of direct public OBL
+forks. A changed fork's `pushedAt` schedules a read of its latest 100
+[repository activities](https://docs.github.com/en/rest/repos/repos#list-repository-activities)
+by repository ID. For branch updates the Worker compares up to ten owner
+commits on either side of each update. It checks the pusher and author IDs,
+skips merges and upstream commits, and processes updates in time order.
+One fork gets a turn per minute within the six reserved subrequests.
+Recent changes get a second look to allow for GitHub's activity list
+catching up. A failed read leaves the previous time available for retry.
+
+Migration `0016_obl_fork_pushes.sql` keeps the old reading until a newer
+push qualifies. The private scan row holds the repository ID, times and
+up to 1,000 account-specific commit fingerprints to recognize copies even
+after the original push leaves the activity page. Scans drop markers older
+than 30 days and remove rows idle for 30 days. No raw SHAs, branch names,
+messages or emails are stored here. The island can keep the public time in
+a baked snapshot.
 
 The deploy workflow applies the migration before deploying the Worker
 with `OBL_FORK_ACTIVITY = "1"` in `worker/wrangler.toml`. Set it to `"0"`
