@@ -15,6 +15,7 @@ import {
 } from "./comments";
 import { ContributorResolver } from "./identity";
 import { RateLimited } from "./github";
+import { syncForks } from "./forks";
 import { refreshOneLogin } from "./logins";
 import type { RepoRef } from "./types";
 import type { SyncContext } from "./context";
@@ -96,7 +97,9 @@ export async function runSync(
   }
 
   const runId = run.id;
-  const budget = new Budget();
+  // Always leave at least 34 of the 40 subrequests for the normal rotation.
+  const forks = trigger === "cron" && env.OBL_FORK_ACTIVITY === "1";
+  const budget = new Budget(forks ? 34 : 40);
   let ctx: SyncContext | undefined;
   let kind: SyncResult["kind"] = "incremental";
   let phase = "initializing";
@@ -249,6 +252,23 @@ export async function runSync(
         done = false;
         break;
       }
+    }
+
+    if (
+      forks &&
+      budget.rateRemaining > 500 &&
+      repos.some((r) => r.name === "oogaboogaland")
+    ) {
+      const extra = new Budget(6);
+      try {
+        if (await syncForks(env, extra, state, now))
+          ctx.contributorsChanged = 1;
+      } catch {
+        // An optional reading must never interrupt the org rollups or log
+        // GitHub response bodies. Retry from the last complete page.
+        console.warn(JSON.stringify({ event: "fork_sync_failed", runId }));
+      }
+      budget.spend(extra.spent);
     }
 
     if (ctx.eventsWritten > 0) {

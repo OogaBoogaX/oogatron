@@ -103,6 +103,36 @@ The rules:
   says `dependabot` for a PR author but `dependabot[bot]` for a commit author,
   with the same account id) and excluded from responses by default.
 
+### Personal OBL forks
+
+When enabled, [OBL #1997](https://github.com/OogaBoogaX/oogaboogaland/issues/1997)
+adds `obl_fork_activity` to `/v2/stats`. Each row carries just `login` and
+`last_seen_at`. The island uses the later of this time and ordinary activity
+for clanking and routes the work to OBL. A contributor can work on a fork
+without appearing among OBL's upstream contributors. The event store,
+onboarding, tally, ticker and leaderboards keep their existing inputs.
+
+After the normal cron walks, the Worker checks a page of OBL's direct public
+forks by GitHub ID. A change in push time schedules a read of every branch,
+25 at a time. Each branch supplies up to ten recent commits attributed to
+the fork owner. The Worker checks the linked author ID, skips merges and
+already tracked SHAs and uses the newest commit time within 30 days.
+An unchanged fork costs no branch requests. Up to six of the 40 budgeted
+subrequests cover this work, retries included. Fork reads stop near the
+GitHub rate limit. A failed read keeps the previous timestamp.
+
+Migration `0015_obl_fork_activity.sql` stores one row per known human
+account with the repository ID, push and scan times, branch cursor and
+latest qualifying commit time. The scanner drops rows idle for 30 days.
+It stores no branch names, messages, SHAs or emails. The island can keep
+the public time in a baked snapshot.
+
+Apply the migration before enabling the Worker variable
+`OBL_FORK_ACTIVITY=1`. Leave it unset or set it to `0` to disable both
+polling and output. The two settings have separate cache keys. No backfill
+is required. During rollout, check the cron logs for `fork_sync_failed` and
+`fork_page_failed` and compare a fork-only push with the ordinary totals.
+
 ## API
 
 All responses are JSON with CORS enabled for GET, cached in KV for 60 seconds,

@@ -2,6 +2,7 @@ import { RECENT_FETCH, retainRecent, shortGroups } from "../db/recent";
 import { botFilter } from "../db/queries";
 import { COUNTED } from "../db/rollups";
 import { isoWeek } from "../util/isoweek";
+import { forkActivity } from "../sync/forks";
 import { json } from "./respond";
 
 interface ContributorRow {
@@ -567,5 +568,11 @@ export async function handleStatsV3(
   request: Request,
 ): Promise<Response> {
   const url = new URL(request.url);
-  return json(shapeV3(await assembleModel(env, url)), undefined, 3);
+  const stats = shapeV3(await assembleModel(env, url));
+  // An Ooga may work on a fork without ever contributing to upstream OBL.
+  // Keep repository membership, eligibility, history and all tallies untouched.
+  if (env.OBL_FORK_ACTIVITY === "1") {
+    stats.obl_fork_activity = await forkActivity(env.DB);
+  }
+  return json(stats, undefined, 3);
 }

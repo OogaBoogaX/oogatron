@@ -36,7 +36,8 @@ export async function cached(
   const gen = (await env.CACHE.get(GEN_KEY)) ?? "0";
   // Prefix tracks the contract's schema_version: bumping it guarantees no
   // stale-shaped body survives a deploy, even within the TTL.
-  const key = `v3:${gen}:${url.pathname}${url.search}`;
+  const forks = url.pathname === "/v2/stats" && env.OBL_FORK_ACTIVITY === "1";
+  const key = `v3:${forks ? "forks:" : ""}${gen}:${url.pathname}${url.search}`;
 
   const hit = await env.CACHE.get(key);
   if (hit !== null) {

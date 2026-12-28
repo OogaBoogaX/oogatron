@@ -3,4 +3,5 @@
 interface Env {
   GITHUB_TOKEN: string;
   ADMIN_TOKEN: string;
+  OBL_FORK_ACTIVITY?: string;
 }
