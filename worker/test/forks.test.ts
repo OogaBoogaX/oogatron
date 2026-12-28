@@ -59,6 +59,7 @@ let events: ReturnType<typeof push>[],
   histories: Record<string, ReturnType<typeof commit>[]>,
   queries: string[];
 let currentCommits: typeof commits;
+let walkEndsAt: number | undefined;
 beforeAll(() => {
   fetchMock.activate();
   fetchMock.disableNetConnect();
@@ -86,7 +87,13 @@ beforeAll(() => {
       const { query, variables } = JSON.parse(String(opts.body));
       const op = query.match(/query (\w+)/)[1];
       queries.push(op);
-      if (op === "Commits") return currentCommits;
+      if (op === "Commits") {
+        if (walkEndsAt !== undefined) {
+          vi.setSystemTime(walkEndsAt);
+          walkEndsAt = undefined;
+        }
+        return currentCommits;
+      }
       if (op === "PRs") return prs;
       if (op === "Issues") return issues;
       if (op === "CommitComments") return comments;
@@ -168,6 +175,8 @@ beforeEach(async () => {
   expect(queries).not.toContain("OblForks");
 });
 afterEach(() => {
+  walkEndsAt = undefined;
+  vi.useRealTimers();
   vi.restoreAllMocks();
   fetchMock.assertNoPendingInterceptors();
 });
@@ -333,6 +342,29 @@ it("does not wake the owner for an unchanged base, a sync merge or another pushe
   expect((await stats()).obl_fork_activity).toEqual([]);
 });
 
+it("includes a push during the ordinary walk and spends only one follow-up even after a shorter walk", async () => {
+  const start = Date.now();
+  vi.setSystemTime(start);
+  walkEndsAt = start + 20000;
+  const own = commit("e".repeat(40), ago(120));
+  pushedAt = new Date(start + 15000).toISOString();
+  histories[own.oid] = [own];
+  events = [push("a".repeat(40), ago(-1)), push(own.oid, pushedAt)];
+  const result = await runSync(enabled(), "cron");
+  expect(result.budgetSpent).toBeLessThanOrEqual(40);
+  expect((await stats()).obl_fork_activity).toEqual([
+    { login: "alice", last_seen_at: pushedAt },
+  ]);
+  events.shift();
+  for (const elapsed of [70000, 130000, 190000]) {
+    vi.setSystemTime(start + elapsed);
+    await runSync(enabled(), "cron");
+  }
+  expect(queries.filter((q) => q === "OblForks")).toHaveLength(4);
+  expect(queries.filter((q) => q === "activity")).toHaveLength(2);
+  expect(queries.filter((q) => q === "OblForkPushes")).toHaveLength(2);
+});
+
 it("recovers a push that reached repository activity after the first poll", async () => {
   const own = commit("f".repeat(40), ago(360));
   pushedAt = ago(0);
@@ -340,6 +372,7 @@ it("recovers a push that reached repository activity after the first poll", asyn
   expect((await stats()).obl_fork_activity).toEqual([]);
   histories[own.oid] = [own];
   events = [push(own.oid, pushedAt)];
+  vi.setSystemTime(Date.parse(pushedAt) + 60000);
   await runSync(enabled(), "cron");
   expect((await stats()).obl_fork_activity).toEqual([
     { login: "alice", last_seen_at: pushedAt },

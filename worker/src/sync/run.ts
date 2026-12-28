@@ -261,8 +261,7 @@ export async function runSync(
     ) {
       const extra = new Budget(6);
       try {
-        if (await syncForks(env, extra, state, now))
-          ctx.contributorsChanged = 1;
+        if (await syncForks(env, extra, state)) ctx.contributorsChanged = 1;
       } catch {
         // An optional reading must never interrupt the org rollups or log
         // GitHub response bodies. Retry from the last complete page.
