@@ -211,10 +211,12 @@ export async function syncForks(
   env: Env,
   budget: Budget,
   state: Map<string, unknown>,
-  now: string,
 ): Promise<boolean> {
   const db = env.DB;
-  const timeNow = Date.parse(now),
+  // Include pushes made during the ordinary walks. Freeze one cutoff for
+  // both the fork list and its activity so later pushes stay pending.
+  const timeNow = Date.now(),
+    now = new Date(timeNow).toISOString(),
     oldest = timeNow - WINDOW;
   const cutoff = new Date(oldest).toISOString();
   const options: Options = {
@@ -235,9 +237,6 @@ export async function syncForks(
   );
   const root = data.repository as { id: string; forks: Page<Fork> };
   const { nodes, pageInfo } = root.forks;
-  // The ordinary walks may have taken several seconds. If a push arrived
-  // after this run started, leave it pending instead of marking an unseen
-  // commit as already read while rejecting future timestamps.
   const candidates = nodes.filter((fork): fork is Fork => {
     if (
       !fork?.databaseId ||
@@ -266,11 +265,14 @@ export async function syncForks(
     if (
       scan.fork_id === fork.id &&
       scan.fingerprints !== null &&
-      scan.pushed_at === fork.pushedAt &&
-      // Allow one follow-up read if the activity list was still catching up.
-      Date.parse(scan.checked_at!) >= Date.parse(fork.pushedAt!) + 60000
-    )
-      continue;
+      scan.pushed_at === fork.pushedAt
+    ) {
+      // Recheck a recent push once after a minute for lagging activity.
+      // A shorter ordinary walk next time must not add a third read.
+      const recheck = Date.parse(fork.pushedAt!) + 60000;
+      if (timeNow < recheck || Date.parse(scan.checked_at!) >= recheck)
+        continue;
+    }
     pending.push({ fork, scan });
   }
   // Take turns even if someone pushes every minute. For the one-time

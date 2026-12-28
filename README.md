@@ -118,13 +118,15 @@ dates and poll times do not set it. This includes the first push to a new
 branch. Syncs, tags, deletions and repeat commits do not earn another hour.
 
 After the normal cron walks, Oogatron checks a page of direct public OBL
-forks. A changed fork's `pushedAt` schedules a read of its latest 100
+forks. The cutoff for both the fork list and its activity is the start of
+that check, so a push during the earlier walks can qualify in the same run.
+A changed fork's `pushedAt` schedules a read of its latest 100
 [repository activities](https://docs.github.com/en/rest/repos/repos#list-repository-activities)
 by repository ID. For branch updates the Worker compares up to ten owner
 commits on either side of each update. It checks the pusher and author IDs,
 skips merges and upstream commits, and processes updates in time order.
 One fork gets a turn per minute within the six reserved subrequests.
-Recent changes get a second look to allow for GitHub's activity list
+Recent changes get one second look after a minute to allow for GitHub's activity list
 catching up. A failed read leaves the previous time available for retry.
 
 Migration `0016_obl_fork_pushes.sql` keeps the old reading until a newer
