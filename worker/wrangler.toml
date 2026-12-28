@@ -7,6 +7,9 @@ compatibility_flags = ["nodejs_compat"]
 # Served at https://oogatron.wickedsmartbitcoin.workers.dev.
 workers_dev = true
 
+[vars]
+OBL_FORK_ACTIVITY = "1"
+
 [observability]
 enabled = true
 

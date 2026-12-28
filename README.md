@@ -127,9 +127,9 @@ latest qualifying commit time. The scanner drops rows idle for 30 days.
 It stores no branch names, messages, SHAs or emails. The island can keep
 the public time in a baked snapshot.
 
-Apply the migration before enabling the Worker variable
-`OBL_FORK_ACTIVITY=1`. Leave it unset or set it to `0` to disable both
-polling and output. The two settings have separate cache keys. No backfill
+The deploy workflow applies the migration before deploying the Worker
+with `OBL_FORK_ACTIVITY = "1"` in `worker/wrangler.toml`. Set it to `"0"`
+and redeploy to disable polling and output. The settings have separate cache keys. No backfill
 is required. During rollout, check the cron logs for `fork_sync_failed` and
 `fork_page_failed` and compare a fork-only push with the ordinary totals.
 
