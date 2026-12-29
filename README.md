@@ -152,11 +152,12 @@ original field. The same ownership, authorship and contribution rules apply
 to every active repository in the ordinary sync.
 
 The deployed configuration uses `OBL_FORK_ACTIVITY = "1"`,
-`TOB_FORK_ACTIVITY = "monitor"` and an empty `TOB_FORK_SHADOW_START`.
-This monitors all active projects continuously and keeps their readings
-private. Only OBL fork activity reaches the stats feed, caches and island.
-No timed trial, extra cache sampling or trial telemetry runs in this mode.
-Set `TOB_FORK_ACTIVITY` to `"0"` to stop the extra checks.
+`TOB_FORK_ACTIVITY = "1"` and an empty `TOB_FORK_SHADOW_START`.
+It publishes verified push times for clanking across active projects.
+Contribution counts, eligibility and repository membership stay unchanged.
+Set `TOB_FORK_ACTIVITY` to `"monitor"` and redeploy to keep scanning privately,
+or to `"0"` to stop the extra checks. Both settings leave OBL enabled.
+Existing snapshots can retain earlier timestamps until refreshed.
 
 The minute cron still reserves 34 of its 40 requests for normal work. OBL
 gets the first call on the other six, including follow-ups and retries.
@@ -164,8 +165,8 @@ On a quiet pass with time and GitHub quota to spare, up to three remaining
 requests can list another project's forks or verify one queued fork.
 A project with no recent forks waits 15 minutes between listings. One
 with recent but unchanged forks waits five. Sustained OBL activity can
-defer other projects indefinitely. If publication is enabled later, times
-appear on the next ordinary stats rebuild, which can take another 15 minutes.
+defer other projects indefinitely. Verified project times appear on the
+next ordinary stats rebuild, which can take another 15 minutes.
 The clanking hour still starts at the actual push.
 
 Migration `0017_project_forks.sql` keeps a private scan row per project and
@@ -179,7 +180,7 @@ measurements. OBL's existing cursor stays visible.
 ### Optional timed comparison
 
 Apply migration 0017 before deploying the Worker. For a separate, timed
-comparison switch from continuous monitoring to `TOB_FORK_ACTIVITY = "0"`
+comparison switch to `TOB_FORK_ACTIVITY = "0"`
 and leave `OBL_FORK_ACTIVITY = "1"`. An empty `TOB_FORK_SHADOW_START`
 then gives the OBL-only baseline.
 
@@ -221,11 +222,11 @@ once per shadow block. Only counts appear in the private
 Account for sample claims, background reads, bookkeeping, storage, Worker
 CPU, KV and logs separately from the scan counters.
 
-Leave publication off unless OBL responsiveness and ordinary sync progress
-hold and account-wide incremental charges are zero. Publishing later
-requires clearing the start, setting `TOB_FORK_ACTIVITY = "1"` and
-redeploying. Return that flag to zero to restore OBL-only monitoring
-without losing OBL history.
+Check OBL responsiveness, ordinary sync progress and incremental charges.
+If OBL slows down or costs rise, restore OBL-only monitoring by setting
+`TOB_FORK_ACTIVITY = "0"`, clearing the start and redeploying.
+To publish after a comparison, clear the start, set
+`TOB_FORK_ACTIVITY = "1"` and redeploy.
 
 ## API
 
