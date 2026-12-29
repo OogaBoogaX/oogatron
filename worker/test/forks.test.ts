@@ -14,7 +14,11 @@ import prs from "./fixtures/graphql/prs-page.json";
 import issues from "./fixtures/graphql/issues-page.json";
 import comments from "./fixtures/graphql/commit-comments.json";
 
-const enabled = () => ({ ...env, OBL_FORK_ACTIVITY: "1" });
+const enabled = () => ({
+  ...env,
+  OBL_FORK_ACTIVITY: "1",
+  TOB_FORK_ACTIVITY: "0",
+});
 const stats = async (bindings: Env = enabled()) => {
   const res = await worker.fetch(
     new Request("https://oogatron.test/v2/stats"),
@@ -786,4 +790,79 @@ it("prunes expired trial rows on daily maintenance with scanning off", async () 
   expect(
     (await env.DB.prepare("SELECT repo FROM project_forks").all()).results,
   ).toEqual([{ repo: "bedrock" }]);
+});
+
+it("continuously monitors active projects without a trial or public fork data beyond OBL", async () => {
+  const start = Date.now();
+  vi.setSystemTime(start);
+  const monitor = { ...enabled(), TOB_FORK_ACTIVITY: "monitor" };
+  const { monitorProjects, publishProjects, trialWindow } =
+    await import("../src/sync/fork-trial");
+  expect(monitorProjects(monitor)).toBe(true);
+  expect(publishProjects(monitor)).toBe(false);
+  expect(monitorProjects({ ...monitor, TOB_FORK_SHADOW_START: ago(31) })).toBe(
+    false,
+  );
+  expect(monitorProjects({ ...monitor, OBL_FORK_ACTIVITY: "0" })).toBe(false);
+  expect(monitorProjects({ ...monitor, TOB_FORK_ACTIVITY: "other" })).toBe(
+    false,
+  );
+  for (const name of ["bedrock", "entropylab"])
+    await env.DB.prepare("INSERT INTO repos VALUES (?,'rock',1,?,?)")
+      .bind(name, ago(2), ago(2))
+      .run();
+  const tick = async (minute: number) => {
+    vi.setSystemTime(start + minute * 60000);
+    queries = [];
+    expect(trialWindow(monitor, Date.now())).toBeUndefined();
+    const result = await runSync(monitor, "cron");
+    expect(result.budgetSpent).toBeLessThanOrEqual(40);
+    expect(queries).toContain("OblForks");
+    return queries;
+  };
+  const own = commit("7".repeat(40), ago(100));
+  histories[own.oid] = [own];
+  events = [push(own.oid, pushedAt)];
+  await tick(0);
+  const original = await stats();
+  const generation = await env.CACHE.get("cache:gen");
+  const work = commit("8".repeat(40), ago(90));
+  histories[work.oid] = [work];
+  events = [push(work.oid, projectAt)];
+  expect(await tick(1)).toContain("list:bedrock");
+  expect(await tick(2)).toContain("activity");
+  expect(await tick(3)).toContain("list:entropylab");
+  expect(await tick(4)).toContain("activity");
+  const privateTimes = await env.DB.prepare(
+    "SELECT repo, last_push_at FROM project_forks ORDER BY repo",
+  ).all();
+  expect(privateTimes.results).toEqual(
+    ["bedrock", "entropylab"].map((repo) => ({
+      repo,
+      last_push_at: projectAt,
+    })),
+  );
+  expect(await env.CACHE.get("cache:gen")).toBe(generation);
+  expect(await stats(monitor)).toEqual(original);
+  await env.CACHE.put("cache:gen", "cold");
+  expect(await stats(monitor)).toEqual(original);
+  // Keep the discovery cache current while jumping beyond the trial duration.
+  vi.setSystemTime(start + 181 * 60000);
+  await env.DB.prepare("UPDATE repos SET last_checked_at=?").bind(ago(0)).run();
+  expect(await tick(181)).toContain("list:bedrock");
+  const health = await worker.fetch(
+    new Request("https://oogatron.test/v1/health"),
+    monitor,
+  );
+  const body = await health.json<any>();
+  expect(
+    Object.keys(body.sync_state).some(
+      (k) => k.startsWith("*/fork") || k === "bedrock/forks",
+    ),
+  ).toBe(false);
+  expect(
+    await env.DB.prepare(
+      "SELECT count(*) AS n FROM sync_runs WHERE json_type(detail,'$.forkTrial') IS NOT NULL",
+    ).first("n"),
+  ).toBe(0);
 });

@@ -16,7 +16,7 @@ import {
 import { ContributorResolver } from "./identity";
 import { RateLimited } from "./github";
 import { pruneProjectForks, syncForks } from "./forks";
-import { publishProjects, trialWindow, trialReading } from "./fork-trial";
+import { monitorProjects, trialWindow, trialReading } from "./fork-trial";
 import { refreshOneLogin } from "./logins";
 import type { RepoRef } from "./types";
 import type { SyncContext } from "./context";
@@ -291,8 +291,8 @@ export async function runSync(
       try {
         // No extra work in front of fresh upstream activity or an OBL cache bump.
         const projects =
-          (publishProjects(env) ||
-            (trial?.shadow && budget.rateRemaining > 1000)) &&
+          (monitorProjects(env) || trial?.shadow) &&
+          budget.rateRemaining > 1000 &&
           !ctx.eventsWritten &&
           !ctx.contributorsChanged
             ? repos

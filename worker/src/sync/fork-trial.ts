@@ -9,6 +9,17 @@ export function publishProjects(env: Env) {
   );
 }
 
+// Continuous monitoring uses the normal rotation without trial timing,
+// measurement writes or a public response. Unknown settings stay off.
+export function monitorProjects(env: Env) {
+  return (
+    publishProjects(env) ||
+    (env.OBL_FORK_ACTIVITY === "1" &&
+      env.TOB_FORK_ACTIVITY === "monitor" &&
+      env.TOB_FORK_SHADOW_START === "")
+  );
+}
+
 const BLOCK = 30 * 60_000;
 
 // Assign runs before seeing the workload. Each minute of the hour gets

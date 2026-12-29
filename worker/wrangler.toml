@@ -9,8 +9,8 @@ workers_dev = true
 
 [vars]
 OBL_FORK_ACTIVITY = "1"
-# Opt in only after checking #2019's cost and latency conditions.
-TOB_FORK_ACTIVITY = "0"
+# Continuous private scans. Only "1" also publishes results.
+TOB_FORK_ACTIVITY = "monitor"
 # Optional one-shot UTC comparison. Any nonempty value blocks publication.
 TOB_FORK_SHADOW_START = ""
 

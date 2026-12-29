@@ -151,15 +151,22 @@ adds an optional `repo_fork_activity` array to `/v2/stats`. Each row carries
 original field. The same ownership, authorship and contribution rules apply
 to every active repository in the ordinary sync.
 
+The deployed configuration uses `OBL_FORK_ACTIVITY = "1"`,
+`TOB_FORK_ACTIVITY = "monitor"` and an empty `TOB_FORK_SHADOW_START`.
+This monitors all active projects continuously and keeps their readings
+private. Only OBL fork activity reaches the stats feed, caches and island.
+No timed trial, extra cache sampling or trial telemetry runs in this mode.
+Set `TOB_FORK_ACTIVITY` to `"0"` to stop the extra checks.
+
 The minute cron still reserves 34 of its 40 requests for normal work. OBL
 gets the first call on the other six, including follow-ups and retries.
 On a quiet pass with time and GitHub quota to spare, up to three remaining
 requests can list another project's forks or verify one queued fork.
 A project with no recent forks waits 15 minutes between listings. One
 with recent but unchanged forks waits five. Sustained OBL activity can
-defer other projects indefinitely. Their times appear on the next ordinary
-stats rebuild, which can take another 15 minutes. The clanking hour still
-starts at the actual push.
+defer other projects indefinitely. If publication is enabled later, times
+appear on the next ordinary stats rebuild, which can take another 15 minutes.
+The clanking hour still starts at the actual push.
 
 Migration `0017_project_forks.sql` keeps a private scan row per project and
 known owner. A queued check holds the upstream, fork and owner IDs, archive
@@ -169,12 +176,12 @@ Project passes and daily maintenance prune idle rows, including after a
 trial. Public health omits project cursors, rotation, trial controls and
 measurements. OBL's existing cursor stays visible.
 
-### Private comparison before publication
+### Optional timed comparison
 
-Keep `OBL_FORK_ACTIVITY = "1"` and `TOB_FORK_ACTIVITY = "0"`. Start with
-an empty `TOB_FORK_SHADOW_START` to measure the ordinary deployment.
-Apply migration 0017 before deploying the Worker. Compare a week of OBL
-traffic with the current version, including near-cutoff pushes and retries.
+Apply migration 0017 before deploying the Worker. For a separate, timed
+comparison switch from continuous monitoring to `TOB_FORK_ACTIVITY = "0"`
+and leave `OBL_FORK_ACTIVITY = "1"`. An empty `TOB_FORK_SHADOW_START`
+then gives the OBL-only baseline.
 
 For an authorized private trial set `TOB_FORK_SHADOW_START` to a single
 UTC instant in `YYYY-MM-DDTHH:mm:ss.sssZ` format. Keep the public flag
