@@ -261,7 +261,19 @@ export async function runSync(
     ) {
       const extra = new Budget(6);
       try {
-        if (await syncForks(env, extra, state)) ctx.contributorsChanged = 1;
+        // No extra work in front of fresh upstream activity or an OBL cache bump.
+        const projects =
+          env.TOB_FORK_ACTIVITY === "1" &&
+          !ctx.eventsWritten &&
+          !ctx.contributorsChanged
+            ? repos
+                .map((r) => r.name)
+                .filter((name) => name !== "oogaboogaland")
+            : [];
+        if (
+          await syncForks(env, extra, state, projects, Date.parse(now) + 50000)
+        )
+          ctx.contributorsChanged = 1;
       } catch {
         // An optional reading must never interrupt the org rollups or log
         // GitHub response bodies. Retry from the last complete page.

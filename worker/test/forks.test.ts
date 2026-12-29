@@ -60,6 +60,8 @@ let events: ReturnType<typeof push>[],
   queries: string[];
 let currentCommits: typeof commits;
 let walkEndsAt: number | undefined;
+let projectAt: string;
+const expanded = () => ({ ...enabled(), TOB_FORK_ACTIVITY: "1" });
 beforeAll(() => {
   fetchMock.activate();
   fetchMock.disableNetConnect();
@@ -98,6 +100,31 @@ beforeAll(() => {
       if (op === "Issues") return issues;
       if (op === "CommitComments") return comments;
       if (op === "OblForks") {
+        if (variables.name !== "oogaboogaland") {
+          queries[queries.length - 1] = "list:" + variables.name;
+          const fork = {
+            id: "other-fork",
+            databaseId: 42,
+            pushedAt: projectAt,
+            owner: { id: "alice", databaseId: 1001 },
+          };
+          return {
+            data: {
+              rateLimit: { remaining },
+              repository: {
+                id: "project",
+                forks: {
+                  pageInfo: end,
+                  nodes: [
+                    fork,
+                    { ...fork, owner: { id: "robot", databaseId: 9876543 } },
+                    { ...fork, owner: { id: "unknown", databaseId: 7654321 } },
+                  ],
+                },
+              },
+            },
+          };
+        }
         if (fail)
           return { errors: [{ type: "RATE_LIMITED", message: "limited" }] };
         const fork = {
@@ -140,7 +167,9 @@ beforeAll(() => {
             rateLimit: { remaining },
             node: {
               visibility: "PUBLIC",
-              parent: { id: "upstream" },
+              parent: {
+                id: variables.fork === "other-fork" ? "project" : "upstream",
+              },
               owner: { id: "alice" },
               ...heads,
             },
@@ -161,6 +190,7 @@ beforeEach(async () => {
   remaining = 4900;
   fail = false;
   pushedAt = ago(3);
+  projectAt = ago(2);
   currentCommits = structuredClone(commits);
 
   await env.DB.prepare(
@@ -377,4 +407,138 @@ it("recovers a push that reached repository activity after the first poll", asyn
   expect((await stats()).obl_fork_activity).toEqual([
     { login: "alice", last_seen_at: pushedAt },
   ]);
+});
+
+it("retains OBL's same-run push and follow-up ahead of another project, and spends only quiet turns there", async () => {
+  const start = Date.now();
+  vi.setSystemTime(start);
+  await env.DB.prepare("INSERT INTO repos VALUES ('entropylab','rock',1,?,?)")
+    .bind(pushedAt, pushedAt)
+    .run();
+  const own = commit("7".repeat(40), ago(300));
+  const lab = commit("8".repeat(40), ago(200));
+  histories[own.oid] = [own];
+  histories[lab.oid] = [lab];
+  const both = expanded();
+  const tick = async (seconds: number) => {
+    queries = [];
+    vi.setSystemTime(start + seconds * 1000);
+    const result = await runSync(both, "cron");
+    expect(result.budgetSpent).toBeLessThanOrEqual(40);
+    return queries.filter(
+      (q) => q.startsWith("Obl") || q === "activity" || q.startsWith("list:"),
+    );
+  };
+  walkEndsAt = start + 20000;
+  pushedAt = new Date(start + 15000).toISOString();
+  events = [push(own.oid, pushedAt)];
+  const work = ["OblForks", "activity", "OblForkPushes"];
+  expect(await tick(0)).toEqual(work);
+  const original = await stats();
+  expect(original.obl_fork_activity).toEqual([
+    { login: "alice", last_seen_at: pushedAt },
+  ]);
+  expect(await tick(80)).toEqual(work);
+  expect(await tick(140)).toEqual(["OblForks", "list:entropylab"]);
+  // A fresh OBL update preempts a queued project without dropping it.
+  pushedAt = new Date(start + 151000).toISOString();
+  const second = commit("6".repeat(40), ago(160));
+  histories[second.oid] = [second, own];
+  events.unshift(push(second.oid, pushedAt, own.oid));
+  expect(await tick(200)).toEqual(work);
+  const updated = await stats();
+  expect(updated).toEqual({
+    ...original,
+    obl_fork_activity: [{ login: "alice", last_seen_at: pushedAt }],
+  });
+  const generation = await env.CACHE.get("cache:gen");
+  expect(await tick(260)).toEqual(work);
+  events = [push(lab.oid, projectAt)];
+  expect(await tick(320)).toEqual(work);
+  expect(await env.CACHE.get("cache:gen")).toBe(generation);
+  const visible = await stats(both);
+  expect(visible).toEqual({
+    ...updated,
+    repo_fork_activity: [
+      { login: "alice", repo: "entropylab", last_seen_at: projectAt },
+    ],
+  });
+  expect(await stats()).toEqual(updated);
+  expect(await tick(380)).toEqual(["OblForks", "list:entropylab"]);
+  expect(await tick(440)).toEqual(["OblForks"]);
+  expect(await tick(680)).toEqual(["OblForks", "list:entropylab"]);
+  const rows = await env.DB.prepare("SELECT * FROM project_forks").all();
+  expect(rows.results).toHaveLength(1);
+  expect(JSON.stringify(rows.results)).not.toContain(lab.oid);
+  expect(JSON.stringify(rows.results)).not.toContain("refs/heads");
+});
+
+it("rotates active projects, preserves verified times through failures and backs off near either limit", async () => {
+  const { syncForks, forkActivity } = await import("../src/sync/forks");
+  const { loadSyncState } = await import("../src/db/queries");
+  const { Budget } = await import("../src/sync/budget");
+  const names = ["bedrock", "bananapayserver"];
+  const start = Date.now();
+  vi.setSystemTime(start);
+  for (const name of names)
+    await env.DB.prepare("INSERT INTO repos VALUES (?,'rock',1,?,?)")
+      .bind(name, pushedAt, pushedAt)
+      .run();
+  const tick = async (until = 45000) => {
+    queries = [];
+    const budget = new Budget(6);
+    vi.setSystemTime(Date.now() + 60000);
+    try {
+      await syncForks(
+        expanded(),
+        budget,
+        await loadSyncState(env.DB),
+        names,
+        Date.now() + until,
+      );
+      return queries;
+    } finally {
+      expect(budget.spent).toBeLessThanOrEqual(6);
+    }
+  };
+  await tick(); // establish OBL
+  expect(await tick(2000)).toEqual(["OblForks"]);
+  remaining = 700;
+  expect(await tick()).toEqual(["OblForks"]);
+  remaining = 4000;
+  expect(await tick()).toEqual(["OblForks", "list:bedrock"]);
+  const own = commit("9".repeat(40), ago(70));
+  histories[own.oid] = [own];
+  events = [push(own.oid, projectAt)];
+  await tick();
+  const first = { repo: "bedrock", login: "alice", last_seen_at: projectAt };
+  expect(await forkActivity(env.DB, true)).toEqual([first]);
+  projectAt = ago(4);
+  expect(await tick()).toEqual(["OblForks", "list:bananapayserver"]);
+  events = [push(own.oid, projectAt)];
+  await tick();
+  expect(await forkActivity(env.DB, true)).toEqual(
+    expect.arrayContaining([
+      first,
+      { ...first, repo: "bananapayserver", last_seen_at: projectAt },
+    ]),
+  );
+  projectAt = ago(1);
+  expect(await tick()).toEqual(["OblForks", "list:bedrock"]);
+  failActivity = true;
+  await expect(tick()).rejects.toThrow("GitHub activity unavailable");
+  expect(await forkActivity(env.DB, true)).toContainEqual(first);
+  failActivity = false;
+  expect(await tick()).toEqual(["OblForks", "list:bananapayserver"]);
+  await tick();
+  expect(await tick()).toEqual(["OblForks", "list:bedrock"]);
+  events = [push(own.oid, projectAt)];
+  await tick();
+  expect(await forkActivity(env.DB, true)).toContainEqual(first);
+  vi.setSystemTime(start + 31 * 86400000);
+  expect(await forkActivity(env.DB, true)).toEqual([]);
+  await tick();
+  expect(
+    (await env.DB.prepare("SELECT * FROM project_forks").all()).results,
+  ).toHaveLength(0);
 });

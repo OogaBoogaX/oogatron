@@ -23,7 +23,11 @@ export async function githubGraphQL(
   budget: Budget,
   query: string,
   variables: Record<string, unknown>,
-  options?: { signal?: AbortSignal; requireComplete?: boolean },
+  options?: {
+    signal?: AbortSignal;
+    requireComplete?: boolean;
+    retry?: boolean;
+  },
 ): Promise<GqlResult> {
   let attempt = 0;
   for (;;) {
@@ -43,7 +47,11 @@ export async function githubGraphQL(
       await res.body?.cancel();
       throw new RateLimited(`GitHub rate limit response: ${res.status}`);
     }
-    if ((res.status === 502 || res.status === 503) && attempt === 0) {
+    if (
+      (res.status === 502 || res.status === 503) &&
+      attempt === 0 &&
+      options?.retry !== false
+    ) {
       await res.body?.cancel();
       attempt++;
       await new Promise((r) => setTimeout(r, 1000));

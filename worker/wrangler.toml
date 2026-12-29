@@ -9,6 +9,8 @@ workers_dev = true
 
 [vars]
 OBL_FORK_ACTIVITY = "1"
+# Opt in only after checking #2019's cost and latency conditions.
+TOB_FORK_ACTIVITY = "0"
 
 [observability]
 enabled = true

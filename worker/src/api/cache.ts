@@ -1,15 +1,15 @@
 const GEN_KEY = "cache:gen";
-// A cached body is exact until the generation moves: every write the stats
-// show (events, rollups, contributor rows) bumps it in sync/run.ts. The TTL
-// only bounds a change made outside the sync, such as a hand-run migration.
+// Events, rollups, contributor rows and OBL fork times bump the generation
+// in sync/run.ts. Optional project fork times wait for the next rebuild or
+// expiry so they never cause an extra full scan.
 // At 60 s every reader's poll rebuilt the stats from full scans (~90M D1 rows
 // read a day); see generatedNow for why a long-lived body still reads fresh.
 const TTL_SECONDS = 900;
 const GENERATED = /^\{"meta":\{"generated_at":"[^"]*"/;
 
 // Readers (the island's contributor policy, Ooga Chat's public panels) judge
-// staleness by meta.generated_at. A hit is the current data, so it is stamped
-// now, exactly as a rebuild at this moment would be.
+// staleness by meta.generated_at. Keep the normal freshness stamp on a hit.
+// Fork hours always use last_seen_at, even for a delayed project update.
 function generatedNow(body: string): string {
   return body.replace(
     GENERATED,
@@ -37,7 +37,12 @@ export async function cached(
   // Prefix tracks the contract's schema_version: bumping it guarantees no
   // stale-shaped body survives a deploy, even within the TTL.
   const forks = url.pathname === "/v2/stats" && env.OBL_FORK_ACTIVITY === "1";
-  const key = `v3:${forks ? "forks:" : ""}${gen}:${url.pathname}${url.search}`;
+  const prefix = !forks
+    ? ""
+    : env.TOB_FORK_ACTIVITY === "1"
+      ? "projects:"
+      : "forks:";
+  const key = `v3:${prefix}${gen}:${url.pathname}${url.search}`;
 
   const hit = await env.CACHE.get(key);
   if (hit !== null) {

@@ -572,7 +572,16 @@ export async function handleStatsV3(
   // An Ooga may work on a fork without ever contributing to upstream OBL.
   // Keep repository membership, eligibility, history and all tallies untouched.
   if (env.OBL_FORK_ACTIVITY === "1") {
-    stats.obl_fork_activity = await forkActivity(env.DB);
+    const projects = env.TOB_FORK_ACTIVITY === "1";
+    const rows = await forkActivity(env.DB, projects);
+    const obl = [],
+      others = [];
+    for (const { login, last_seen_at, repo } of rows) {
+      if (repo) others.push({ repo, login, last_seen_at });
+      else obl.push({ login, last_seen_at });
+    }
+    stats.obl_fork_activity = obl;
+    if (projects) stats.repo_fork_activity = others;
   }
   return json(stats, undefined, 3);
 }
