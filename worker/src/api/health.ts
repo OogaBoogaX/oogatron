@@ -16,7 +16,11 @@ export async function handleHealth(env: Env): Promise<Response> {
     lastSuccess,
   ] = await env.DB.batch([
     env.DB.prepare("SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1"),
-    env.DB.prepare("SELECT repo, source, cursor, updated_at FROM sync_state"),
+    // Do not disclose even the rotation or per-project scan cursors after
+    // a private trial ends. OBL's original cursor remains visible.
+    env.DB.prepare(`SELECT repo, source, cursor, updated_at FROM sync_state
+      WHERE source NOT IN ('fork_rotation','fork_trial_stop','fork_trial_sample')
+      AND (source != 'forks' OR repo = 'oogaboogaland')`),
     env.DB.prepare(
       "SELECT type, COUNT(*) AS n FROM activity_events GROUP BY type",
     ),
@@ -58,7 +62,12 @@ export async function handleHealth(env: Env): Promise<Response> {
   const last = (lastRun.results[0] ?? null) as Record<string, unknown> | null;
   if (last && typeof last["detail"] === "string") {
     try {
-      last["detail"] = JSON.parse(last["detail"]);
+      const parsed = JSON.parse(last["detail"]);
+      if (parsed?.forkTrial) {
+        parsed.budgetSpent -= parsed.forkTrial.projectRequests;
+        delete parsed.forkTrial;
+      }
+      last["detail"] = parsed;
     } catch {
       // leave as text
     }

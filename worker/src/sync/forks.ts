@@ -5,9 +5,16 @@ import { stateKey, syncStateUpsert } from "../db/queries";
 import { Budget } from "./budget";
 import { githubGraphQL, RateLimited } from "./github";
 import type { PageInfo } from "./types";
+import { measureRows, type TrialReading } from "./fork-trial";
 
 const OBL = "oogaboogaland";
 const WINDOW = 30 * 86400000; // the island's "away" boundary
+
+export function pruneProjectForks(db: D1Database, at: number) {
+  return db
+    .prepare("DELETE FROM project_forks WHERE checked_at < ?")
+    .bind(new Date(at - WINDOW).toISOString());
+}
 const FORKS = `
 query OblForks($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
@@ -61,7 +68,12 @@ interface Commit {
   parents: { totalCount: number };
 }
 
-type Options = { signal: AbortSignal; requireComplete: true };
+type Options = {
+  signal: AbortSignal;
+  requireComplete: true;
+  retry?: false;
+  projectTrial?: TrialReading;
+};
 const ZERO = "0".repeat(40);
 const UPDATES = new Set(["branch_creation", "push", "force_push"]);
 const MAX_SEEN = 1000;
@@ -85,6 +97,7 @@ async function readPushes(
   now: number,
 ) {
   budget.spend();
+  if (options.projectTrial) options.projectTrial.github++;
   const res = await fetch(
     `https://api.github.com/repositories/${fork.databaseId}/activity?per_page=100`,
     {
@@ -141,7 +154,7 @@ async function readPushes(
     const query = `
       query OblForkPushes($fork: ID!, $owner: ID!) {
         node(id: $fork) { ... on Repository {
-          visibility parent { id } owner { id }
+          visibility isArchived parent { id } owner { id }
           ${fields.join("\n")}
         } }
         rateLimit { remaining }
@@ -151,6 +164,7 @@ async function readPushes(
           nodes { oid author { user { id } } parents(first: 1) { totalCount } }
         }
       }`;
+    if (options.projectTrial) options.projectTrial.github++;
     const { data } = await githubGraphQL(
       env,
       budget,
@@ -161,12 +175,14 @@ async function readPushes(
     const repo = data.node as
       | ({
           visibility: string;
+          isArchived: boolean;
           parent: { id: string } | null;
           owner: { id: string };
         } & Record<string, { history: { nodes: Commit[] } } | null>)
       | null;
     if (
       repo?.visibility !== "PUBLIC" ||
+      repo.isArchived ||
       repo.parent?.id !== upstream ||
       repo.owner.id !== fork.owner.id
     )
@@ -207,30 +223,26 @@ async function readPushes(
   };
 }
 
-export async function syncForks(
+// OBL and the other projects use identical eligibility and retry windows.
+async function forkPage(
   env: Env,
   budget: Budget,
   state: Map<string, unknown>,
-): Promise<boolean> {
+  name: string,
+  timeNow: number,
+  options: Options,
+) {
   const db = env.DB;
-  // Include pushes made during the ordinary walks. Freeze one cutoff for
-  // both the fork list and its activity so later pushes stay pending.
-  const timeNow = Date.now(),
-    now = new Date(timeNow).toISOString(),
-    oldest = timeNow - WINDOW;
-  const cutoff = new Date(oldest).toISOString();
-  const options: Options = {
-    signal: AbortSignal.timeout(8000),
-    requireComplete: true,
-  };
-  const after = state.get(stateKey(OBL, "forks")) ?? null;
+  const oldest = timeNow - WINDOW;
+  const after = state.get(stateKey(name, "forks")) ?? null;
+  if (options.projectTrial) options.projectTrial.github++;
   const { data } = await githubGraphQL(
     env,
     budget,
     FORKS,
     {
       owner: OWNER,
-      name: OBL,
+      name,
       after,
     },
     options,
@@ -248,17 +260,28 @@ export async function syncForks(
     const pushed = Date.parse(fork.pushedAt);
     return pushed >= oldest && pushed <= timeNow;
   });
+  const writes: D1PreparedStatement[] = [];
+  const next = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+  if (next !== after) writes.push(syncStateUpsert(db, name, "forks", next));
+  const pending: { fork: Fork; scan: Scan }[] = [];
+  if (!candidates.length && name !== OBL)
+    return { pending, writes, upstream: root.id, active: pageInfo.hasNextPage };
   budget.spend();
+  const source =
+    name === OBL
+      ? "obl_fork_activity f ON f.github_id = c.github_id"
+      : "project_forks f ON f.github_id = c.github_id AND f.repo = ?2";
+  const ids = JSON.stringify(candidates.map((f) => f.owner.databaseId));
   const rows = await db
     .prepare(
       `SELECT c.github_id, f.fork_id, f.pushed_at, f.fingerprints, f.checked_at
-     FROM contributors c LEFT JOIN obl_fork_activity f ON f.github_id = c.github_id
-     WHERE c.github_id IN (SELECT value FROM json_each(?)) AND c.is_bot = 0`,
+     FROM contributors c LEFT JOIN ${source}
+     WHERE c.github_id IN (SELECT value FROM json_each(?1)) AND c.is_bot = 0`,
     )
-    .bind(JSON.stringify(candidates.map((f) => f.owner.databaseId)))
+    .bind(...(name === OBL ? [ids] : [ids, name]))
     .all<Scan>();
+  measureRows(options.projectTrial, rows);
   const known = new Map(rows.results.map((row) => [row.github_id, row]));
-  const pending: { fork: Fork; scan: Scan }[] = [];
   for (const fork of candidates) {
     const scan = known.get(fork.owner.databaseId!);
     if (!scan) continue;
@@ -280,30 +303,70 @@ export async function syncForks(
   const priority = (scan: Scan) =>
     scan.fingerprints === null && scan.pushed_at ? "" : (scan.checked_at ?? "");
   pending.sort((a, b) => priority(a.scan).localeCompare(priority(b.scan)));
-  const writes: D1PreparedStatement[] = [];
-  const next = pageInfo.hasNextPage ? pageInfo.endCursor : null;
-  if (next !== after) writes.push(syncStateUpsert(db, OBL, "forks", next));
+  return { pending, writes, upstream: root.id, active: true };
+}
+
+export async function syncForks(
+  env: Env,
+  budget: Budget,
+  state: Map<string, unknown>,
+  projects: string[] = [],
+  deadline = 0,
+  trial?: TrialReading,
+): Promise<boolean> {
+  const db = env.DB;
+  // Include pushes made during the ordinary walks. Freeze one cutoff for
+  // both the fork list and its activity so later pushes stay pending.
+  const timeNow = Date.now(),
+    now = new Date(timeNow).toISOString(),
+    oldest = timeNow - WINDOW;
+  const cutoff = new Date(oldest).toISOString();
+  const options: Options = {
+    signal: AbortSignal.timeout(8000),
+    requireComplete: true,
+  };
+  if (trial) trial.obl = "listing";
+  const { pending, writes, upstream } = await forkPage(
+    env,
+    budget,
+    state,
+    OBL,
+    timeNow,
+    options,
+  );
   writes.push(
     db
       .prepare("DELETE FROM obl_fork_activity WHERE checked_at < ?")
       .bind(cutoff),
   );
+  if (trial) {
+    trial.oblPending = pending.length;
+    trial.obl = pending.length ? "deferred" : "quiet";
+  }
   for (const { fork, scan } of pending) {
     // Leave room for activity, a GraphQL read with one retry and the D1 batch.
     if (!budget.canAfford(4) || budget.rateRemaining <= 500) break;
+    if (trial)
+      trial.obl =
+        scan.pushed_at === fork.pushedAt
+          ? "follow-up"
+          : scan.pushed_at === ""
+            ? "retry"
+            : "read";
     let page;
     try {
       page = await readPushes(
         env,
         budget,
         options,
-        root.id,
+        upstream,
         fork,
         scan,
         oldest,
         timeNow,
       );
     } catch (error) {
+      if (trial) trial.failed = true;
       // A slow fork yields its turn but keeps its previous good reading.
       console.warn(JSON.stringify({ event: "fork_page_failed" }));
       if (error instanceof RateLimited) break;
@@ -347,21 +410,243 @@ export async function syncForks(
       );
     }
   }
+  // Never put a secondary network request in front of an OBL update or
+  // follow-up. Leave time at the end of the minute for normal housekeeping.
+  const turn =
+    !pending.length &&
+    projects.length &&
+    budget.canAfford(4) &&
+    Number.isFinite(budget.rateRemaining) &&
+    budget.rateRemaining > 1000 &&
+    Date.now() + 8000 < deadline
+      ? nextProject(state, projects, timeNow)
+      : null;
+  if (turn) {
+    writes.push(
+      pruneProjectForks(db, timeNow),
+      db
+        .prepare(
+          `SELECT f.* FROM project_forks f JOIN contributors c USING (github_id)
+        WHERE f.pending IS NOT NULL AND c.is_bot=0 AND f.repo IN (SELECT value FROM json_each(?))
+        ORDER BY f.checked_at, f.repo, f.github_id LIMIT 1`,
+        )
+        .bind(JSON.stringify(projects)),
+    );
+  }
   budget.spend();
   const results = await db.batch(writes);
-  return results.some((r) => r.results.length > 0);
+  if (trial) {
+    trial.oblMs = Date.now() - timeNow;
+    trial.quota = budget.rateRemaining;
+  }
+  if (!turn) {
+    if (trial) {
+      const row = results.at(-1)!.results[0] as
+        { last_push_at: string } | undefined;
+      if (row) trial.oblPushAgeMs = Date.now() - Date.parse(row.last_push_at);
+    }
+    return results.some((r) => r.results.length > 0);
+  }
+  const job = results.at(-1)!.results[0] as unknown as Job | undefined;
+  const before = budget.spent,
+    started = Date.now();
+  if (trial) {
+    measureRows(trial, results.at(-2)!);
+    measureRows(trial, results.at(-1)!);
+    trial.task = job ? "verify" : "list";
+  }
+  try {
+    if (!options.signal.aborted && started < deadline)
+      await projectTurn(
+        env,
+        budget,
+        state,
+        turn,
+        job,
+        options.signal,
+        timeNow,
+        trial,
+      );
+  } finally {
+    if (trial) {
+      trial.projectMs = Date.now() - started;
+      trial.projectRequests = budget.spent - before;
+      trial.quota = budget.rateRemaining;
+    }
+  }
+  // Extra projects ride the next normal cache refresh. They must never
+  // invalidate an OBL cache or cause an extra full stats rebuild.
+  return false;
 }
 
-// Join on stable account id so a rename follows the existing identity. No
-// branch, repository name, commit text or SHA is retained or published.
-export async function forkActivity(db: D1Database) {
+// Only project names and deadlines go into the private rotation. Missing
+// projects start immediately, and an OBL preemption never spends a turn.
+function nextProject(
+  state: Map<string, unknown>,
+  projects: string[],
+  now: number,
+) {
+  const saved = state.get(stateKey("*", "fork_rotation")) as
+    [string, number][] | undefined;
+  const due = new Map(saved);
+  let name = projects[0];
+  for (const project of projects) {
+    if ((due.get(project) ?? 0) < (due.get(name) ?? 0)) name = project;
+  }
+  if ((due.get(name) ?? 0) > now) return null;
+  return {
+    name,
+    advance(db: D1Database, minutes: number) {
+      due.set(name, now + minutes * 60000);
+      return syncStateUpsert(
+        db,
+        "*",
+        "fork_rotation",
+        projects.map((p) => [p, due.get(p) ?? 0]),
+      );
+    },
+  };
+}
+
+interface Job extends Scan {
+  last_push_at: string | null;
+  repo: string;
+  pending: string;
+}
+
+// An idle OBL pass leaves three requests. Use one such pass to discover
+// changes (list, match, queue) and one per owner to verify them (activity,
+// history, write). A failed job yields until its project's next listing.
+// No branch names, raw commits or fork names go into the queue.
+async function projectTurn(
+  env: Env,
+  budget: Budget,
+  state: Map<string, unknown>,
+  turn: NonNullable<ReturnType<typeof nextProject>>,
+  job: Job | undefined,
+  signal: AbortSignal,
+  timeNow: number,
+  trial?: TrialReading,
+) {
+  const db = env.DB;
+  const options: Options = {
+    signal,
+    requireComplete: true,
+    retry: false,
+    projectTrial: trial,
+  };
+  const now = new Date(timeNow).toISOString();
+  if (job) {
+    const { upstream, fork } = JSON.parse(job.pending) as {
+      upstream: string;
+      fork: Fork;
+    };
+    let page;
+    try {
+      page = await readPushes(
+        env,
+        budget,
+        options,
+        upstream,
+        fork,
+        job,
+        timeNow - WINDOW,
+        timeNow,
+      );
+    } catch (error) {
+      budget.spend();
+      const cleared = await db
+        .prepare(
+          "UPDATE project_forks SET pending=NULL WHERE repo=? AND github_id=?",
+        )
+        .bind(job.repo, job.github_id)
+        .run();
+      measureRows(trial, cleared);
+      throw error;
+    }
+    budget.spend();
+    const verified = await db
+      .prepare(
+        `WITH eligible AS (
+        SELECT MAX(json_extract(value,'$.at')) AS stamp FROM json_each(?1) p
+        WHERE NOT EXISTS (SELECT 1 FROM activity_events WHERE repo=?2
+          AND external_id=json_extract(p.value,'$.oid'))
+      )
+      UPDATE project_forks SET pending=NULL, fork_id=?4, pushed_at=?5, checked_at=?6, fingerprints=?7,
+        last_push_at=CASE WHEN (SELECT stamp FROM eligible)>COALESCE(last_push_at,'')
+          THEN (SELECT stamp FROM eligible) ELSE last_push_at END
+      WHERE repo=?2 AND github_id=?3 RETURNING last_push_at`,
+      )
+      .bind(
+        JSON.stringify(page.candidates),
+        job.repo,
+        job.github_id,
+        fork.id,
+        fork.pushedAt,
+        now,
+        page.fingerprints,
+      )
+      .all<{ last_push_at: string | null }>();
+    measureRows(trial, verified);
+    const stamp = verified.results[0]?.last_push_at;
+    if (trial && stamp && stamp !== job.last_push_at)
+      trial.withinHour = Date.now() - Date.parse(stamp) < 3600000;
+    return;
+  }
+
+  const { name, advance } = turn;
+  let page;
+  try {
+    page = await forkPage(env, budget, state, name, timeNow, options);
+  } catch (error) {
+    budget.spend();
+    measureRows(trial, await advance(db, 1).run());
+    throw error;
+  }
+  const { upstream, pending, writes } = page;
+  // A queued page keeps the next turn available for its first check.
+  // Leave unchanged projects alone for five minutes, empty ones for 15.
+  writes.push(advance(db, pending.length ? 0 : page.active ? 5 : 15));
+  if (pending.length) {
+    // At most one page awaiting verification. Bind it as one parameter so
+    // even 100 simultaneous updates fit in the same D1 statement.
+    writes.push(
+      db
+        .prepare(
+          `INSERT INTO project_forks(repo, github_id, checked_at, pending)
+      SELECT ?1, json_extract(value,'$.fork.owner.databaseId'), ?2, value FROM json_each(?3) WHERE true
+      ON CONFLICT(repo,github_id) DO UPDATE SET pending=excluded.pending`,
+        )
+        .bind(
+          name,
+          now,
+          JSON.stringify(pending.map(({ fork }) => ({ upstream, fork }))),
+        ),
+    );
+  }
+  budget.spend();
+  const queued = await db.batch(writes);
+  if (trial) for (const result of queued) measureRows(trial, result);
+}
+
+// Join on stable account id so a rename follows the existing identity.
+// Project names identify upstreams only. Never publish a fork or branch.
+export async function forkActivity(db: D1Database, projects = false) {
   const result = await db
     .prepare(
-      `SELECT c.login, COALESCE(f.last_push_at, f.last_commit_at) AS last_seen_at
+      `SELECT c.login, COALESCE(f.last_push_at, f.last_commit_at) AS last_seen_at${projects ? ", NULL AS repo" : ""}
      FROM obl_fork_activity f JOIN contributors c ON c.github_id = f.github_id
-     WHERE c.is_bot = 0 AND COALESCE(f.last_push_at, f.last_commit_at) >= ? ORDER BY c.login`,
+     WHERE c.is_bot = 0 AND COALESCE(f.last_push_at, f.last_commit_at) >= ?1
+     ${
+       projects
+         ? `UNION ALL SELECT c.login, f.last_push_at, f.repo FROM project_forks f
+       JOIN contributors c USING (github_id) JOIN repos r ON r.name=f.repo
+       WHERE c.is_bot=0 AND r.is_active=1 AND f.last_push_at>=?1`
+         : ""
+     }
+     ORDER BY 1`,
     )
     .bind(new Date(Date.now() - WINDOW).toISOString())
-    .all();
+    .all<{ login: string; last_seen_at: string; repo?: string | null }>();
   return result.results;
 }

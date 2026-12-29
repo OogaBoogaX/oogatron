@@ -25,7 +25,7 @@ flowchart LR
         CRON["Cron trigger<br/>every minute"]
         W["Worker<br/>sync engine + /v1 API"]
         D1[("D1<br/>event-level store + rollups")]
-        KV[("KV<br/>60s response cache")]
+        KV[("KV<br/>15 min response cache")]
         CRON --> W
         W <--> D1
         W <--> KV
@@ -143,10 +143,96 @@ and redeploy to disable polling and output. The settings have separate cache key
 is required. During rollout, check the cron logs for `fork_sync_failed` and
 `fork_page_failed` and compare a fork-only push with the ordinary totals.
 
+### Personal forks of other tracked projects
+
+[OBL #2019](https://github.com/OogaBoogaX/oogaboogaland/issues/2019)
+adds an optional `repo_fork_activity` array to `/v2/stats`. Each row carries
+`repo` (the upstream short name), `login` and `last_seen_at`. OBL keeps its
+original field. The same ownership, authorship and contribution rules apply
+to every active repository in the ordinary sync.
+
+The deployed configuration uses `OBL_FORK_ACTIVITY = "1"`,
+`TOB_FORK_ACTIVITY = "monitor"` and an empty `TOB_FORK_SHADOW_START`.
+This monitors all active projects continuously and keeps their readings
+private. Only OBL fork activity reaches the stats feed, caches and island.
+No timed trial, extra cache sampling or trial telemetry runs in this mode.
+Set `TOB_FORK_ACTIVITY` to `"0"` to stop the extra checks.
+
+The minute cron still reserves 34 of its 40 requests for normal work. OBL
+gets the first call on the other six, including follow-ups and retries.
+On a quiet pass with time and GitHub quota to spare, up to three remaining
+requests can list another project's forks or verify one queued fork.
+A project with no recent forks waits 15 minutes between listings. One
+with recent but unchanged forks waits five. Sustained OBL activity can
+defer other projects indefinitely. If publication is enabled later, times
+appear on the next ordinary stats rebuild, which can take another 15 minutes.
+The clanking hour still starts at the actual push.
+
+Migration `0017_project_forks.sql` keeps a private scan row per project and
+known owner. A queued check holds the upstream, fork and owner IDs, archive
+flag and push time. Only one page of up to 100 forks is queued at a time.
+Scans use the same 1,000-fingerprint limit per row and 30-day window as OBL.
+Project passes and daily maintenance prune idle rows, including after a
+trial. Public health omits project cursors, rotation, trial controls and
+measurements. OBL's existing cursor stays visible.
+
+### Optional timed comparison
+
+Apply migration 0017 before deploying the Worker. For a separate, timed
+comparison switch from continuous monitoring to `TOB_FORK_ACTIVITY = "0"`
+and leave `OBL_FORK_ACTIVITY = "1"`. An empty `TOB_FORK_SHADOW_START`
+then gives the OBL-only baseline.
+
+For an authorized private trial set `TOB_FORK_SHADOW_START` to a single
+UTC instant in `YYYY-MM-DDTHH:mm:ss.sssZ` format. Keep the public flag
+off. The existing cron runs four half-hour blocks in order, OBL only,
+shadow, shadow, OBL only. That gives each minute of an hour a counterpart.
+The recording expires after two hours. An invalid, conflicting or expired
+start never switches on publication. Clear the start to cancel early.
+
+A sync or fork failure, skipped OBL stage, low GitHub quota (1,000 points
+or less) or a run reaching 50 seconds stops further project turns for that
+start time. Investigate the cause before scheduling another window. Check
+for missed or delayed minutes and stop manually for latency regressions,
+ordinary sync backlog or unexpected charges. A partial trial cannot clear
+the release conditions.
+
+Read the private `sync_runs.detail` measurements within a day. Group by
+block and compare the next minute after a project check as well. For example
+
+```sql
+SELECT json_extract(detail,'$.forkTrial.block') AS block, count(*) AS runs,
+       sum(json_extract(detail,'$.forkTrial.github')) AS extra_github,
+       sum(json_extract(detail,'$.forkTrial.rowsRead')) AS extra_reads,
+       sum(json_extract(detail,'$.forkTrial.rowsWritten')) AS extra_writes,
+       sum(json_extract(detail,'$.forkTrial.withinHour')) AS timely_checks,
+       max(json_extract(detail,'$.forkTrial.oblPushAgeMs')) AS max_obl_age_ms
+FROM sync_runs
+WHERE json_valid(detail) AND json_type(detail,'$.forkTrial') = 'object'
+GROUP BY block ORDER BY block;
+```
+
+OBL age measures push to the successful D1 update. Check the first ordinary
+feed poll and the visible island separately. A timely project check can
+still miss the hour if the cache refresh arrives late. On regular
+`/v2/stats` misses a background task can measure the extra serialized bytes
+once per shadow block. Only counts appear in the private
+`fork_trial_payload` log. The public response and cache stay OBL-only.
+Account for sample claims, background reads, bookkeeping, storage, Worker
+CPU, KV and logs separately from the scan counters.
+
+Leave publication off unless OBL responsiveness and ordinary sync progress
+hold and account-wide incremental charges are zero. Publishing later
+requires clearing the start, setting `TOB_FORK_ACTIVITY = "1"` and
+redeploying. Return that flag to zero to restore OBL-only monitoring
+without losing OBL history.
+
 ## API
 
-All responses are JSON with CORS enabled for GET, cached in KV for 60 seconds,
-and carry `meta: { generated_at, repo, schema_version }`.
+All responses are JSON with CORS enabled for GET and carry
+`meta: { generated_at, repo, schema_version }`. Cached responses expire
+after 15 minutes. Ordinary sync changes and new OBL push times invalidate
+them earlier.
 
 | Endpoint | Returns |
 | --- | --- |
