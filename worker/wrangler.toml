@@ -9,8 +9,8 @@ workers_dev = true
 
 [vars]
 OBL_FORK_ACTIVITY = "1"
-# Continuous private scans. Only "1" also publishes results.
-TOB_FORK_ACTIVITY = "monitor"
+# Publish verified project fork times. "monitor" keeps scanning privately.
+TOB_FORK_ACTIVITY = "1"
 # Optional one-shot UTC comparison. Any nonempty value blocks publication.
 TOB_FORK_SHADOW_START = ""
 
