@@ -4,7 +4,8 @@ import { error } from "./api/respond";
 import { handleBackfill } from "./api/admin";
 import { handleContributor, handleContributors } from "./api/contributors";
 import { handleHealth } from "./api/health";
-import { handleStats, handleStatsV3 } from "./api/stats";
+import { handleStats, handleStatsV3, sampleProjectPayload } from "./api/stats";
+import { trialWindow } from "./sync/fork-trial";
 import { runSync } from "./sync/run";
 
 // Hand-rolled route table: five routes don't justify a router dependency, and
@@ -46,7 +47,7 @@ async function cachedCors(
 }
 
 export default {
-  async fetch(request, env): Promise<Response> {
+  async fetch(request, env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (
       request.method === "OPTIONS" &&
@@ -59,7 +60,22 @@ export default {
       const m = pattern.exec(url.pathname);
       if (!m) continue;
       try {
-        return await handler(env, request, ...m.slice(1));
+        const response = await handler(env, request, ...m.slice(1));
+        // Observe ordinary misses only after the OBL response is complete.
+        // A private sample never enters the handler, output or cache.
+        if (
+          ctx &&
+          env.TOB_FORK_SHADOW_START &&
+          url.pathname === "/v2/stats" &&
+          !url.search &&
+          response.ok &&
+          !response.headers.has("x-oogatron-cache")
+        ) {
+          const window = trialWindow(env, Date.now());
+          if (window?.shadow)
+            ctx.waitUntil(sampleProjectPayload(env, window.block));
+        }
+        return response;
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         console.error(

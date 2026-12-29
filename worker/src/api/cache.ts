@@ -1,3 +1,5 @@
+import { publishProjects } from "../sync/fork-trial";
+
 const GEN_KEY = "cache:gen";
 // Events, rollups, contributor rows and OBL fork times bump the generation
 // in sync/run.ts. Optional project fork times wait for the next rebuild or
@@ -37,11 +39,7 @@ export async function cached(
   // Prefix tracks the contract's schema_version: bumping it guarantees no
   // stale-shaped body survives a deploy, even within the TTL.
   const forks = url.pathname === "/v2/stats" && env.OBL_FORK_ACTIVITY === "1";
-  const prefix = !forks
-    ? ""
-    : env.TOB_FORK_ACTIVITY === "1"
-      ? "projects:"
-      : "forks:";
+  const prefix = !forks ? "" : publishProjects(env) ? "projects:" : "forks:";
   const key = `v3:${prefix}${gen}:${url.pathname}${url.search}`;
 
   const hit = await env.CACHE.get(key);

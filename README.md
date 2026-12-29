@@ -165,18 +165,60 @@ Migration `0017_project_forks.sql` keeps a private scan row per project and
 known owner. A queued check holds the upstream, fork and owner IDs, archive
 flag and push time. Only one page of up to 100 forks is queued at a time.
 Scans use the same 1,000-fingerprint limit per row and 30-day window as OBL.
-The next project pass prunes idle rows. Only project names, deadlines and
-pagination cursors go into public sync state.
+Project passes and daily maintenance prune idle rows, including after a
+trial. Public health omits project cursors, rotation, trial controls and
+measurements. OBL's existing cursor stays visible.
 
-Leave `TOB_FORK_ACTIVITY = "0"` until a comparison with the OBL-only
-baseline confirms unchanged OBL latency and no increase in charges. Check
-the ordinary sync's progress, retries, GitHub quota, Worker CPU and requests,
-D1 reads, writes and storage, and cache rebuilds across the account.
-Apply the migration before enabling both switches. Set only
-`TOB_FORK_ACTIVITY` back to `"0"` and redeploy to stop project checks and
-return to OBL's own cache. This leaves OBL's scan history intact. For a
-permanent rollback, clear the private `project_forks` rows once the old
-invocations have finished, since project cleanup also stops.
+### Private comparison before publication
+
+Keep `OBL_FORK_ACTIVITY = "1"` and `TOB_FORK_ACTIVITY = "0"`. Start with
+an empty `TOB_FORK_SHADOW_START` to measure the ordinary deployment.
+Apply migration 0017 before deploying the Worker. Compare a week of OBL
+traffic with the current version, including near-cutoff pushes and retries.
+
+For an authorized private trial set `TOB_FORK_SHADOW_START` to a single
+UTC instant in `YYYY-MM-DDTHH:mm:ss.sssZ` format. Keep the public flag
+off. The existing cron runs four half-hour blocks in order, OBL only,
+shadow, shadow, OBL only. That gives each minute of an hour a counterpart.
+The recording expires after two hours. An invalid, conflicting or expired
+start never switches on publication. Clear the start to cancel early.
+
+A sync or fork failure, skipped OBL stage, low GitHub quota (1,000 points
+or less) or a run reaching 50 seconds stops further project turns for that
+start time. Investigate the cause before scheduling another window. Check
+for missed or delayed minutes and stop manually for latency regressions,
+ordinary sync backlog or unexpected charges. A partial trial cannot clear
+the release conditions.
+
+Read the private `sync_runs.detail` measurements within a day. Group by
+block and compare the next minute after a project check as well. For example
+
+```sql
+SELECT json_extract(detail,'$.forkTrial.block') AS block, count(*) AS runs,
+       sum(json_extract(detail,'$.forkTrial.github')) AS extra_github,
+       sum(json_extract(detail,'$.forkTrial.rowsRead')) AS extra_reads,
+       sum(json_extract(detail,'$.forkTrial.rowsWritten')) AS extra_writes,
+       sum(json_extract(detail,'$.forkTrial.withinHour')) AS timely_checks,
+       max(json_extract(detail,'$.forkTrial.oblPushAgeMs')) AS max_obl_age_ms
+FROM sync_runs
+WHERE json_valid(detail) AND json_type(detail,'$.forkTrial') = 'object'
+GROUP BY block ORDER BY block;
+```
+
+OBL age measures push to the successful D1 update. Check the first ordinary
+feed poll and the visible island separately. A timely project check can
+still miss the hour if the cache refresh arrives late. On regular
+`/v2/stats` misses a background task can measure the extra serialized bytes
+once per shadow block. Only counts appear in the private
+`fork_trial_payload` log. The public response and cache stay OBL-only.
+Account for sample claims, background reads, bookkeeping, storage, Worker
+CPU, KV and logs separately from the scan counters.
+
+Leave publication off unless OBL responsiveness and ordinary sync progress
+hold and account-wide incremental charges are zero. Publishing later
+requires clearing the start, setting `TOB_FORK_ACTIVITY = "1"` and
+redeploying. Return that flag to zero to restore OBL-only monitoring
+without losing OBL history.
 
 ## API
 

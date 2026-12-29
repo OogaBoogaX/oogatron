@@ -5,9 +5,16 @@ import { stateKey, syncStateUpsert } from "../db/queries";
 import { Budget } from "./budget";
 import { githubGraphQL, RateLimited } from "./github";
 import type { PageInfo } from "./types";
+import { measureRows, type TrialReading } from "./fork-trial";
 
 const OBL = "oogaboogaland";
 const WINDOW = 30 * 86400000; // the island's "away" boundary
+
+export function pruneProjectForks(db: D1Database, at: number) {
+  return db
+    .prepare("DELETE FROM project_forks WHERE checked_at < ?")
+    .bind(new Date(at - WINDOW).toISOString());
+}
 const FORKS = `
 query OblForks($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
@@ -61,7 +68,12 @@ interface Commit {
   parents: { totalCount: number };
 }
 
-type Options = { signal: AbortSignal; requireComplete: true; retry?: false };
+type Options = {
+  signal: AbortSignal;
+  requireComplete: true;
+  retry?: false;
+  projectTrial?: TrialReading;
+};
 const ZERO = "0".repeat(40);
 const UPDATES = new Set(["branch_creation", "push", "force_push"]);
 const MAX_SEEN = 1000;
@@ -85,6 +97,7 @@ async function readPushes(
   now: number,
 ) {
   budget.spend();
+  if (options.projectTrial) options.projectTrial.github++;
   const res = await fetch(
     `https://api.github.com/repositories/${fork.databaseId}/activity?per_page=100`,
     {
@@ -151,6 +164,7 @@ async function readPushes(
           nodes { oid author { user { id } } parents(first: 1) { totalCount } }
         }
       }`;
+    if (options.projectTrial) options.projectTrial.github++;
     const { data } = await githubGraphQL(
       env,
       budget,
@@ -221,6 +235,7 @@ async function forkPage(
   const db = env.DB;
   const oldest = timeNow - WINDOW;
   const after = state.get(stateKey(name, "forks")) ?? null;
+  if (options.projectTrial) options.projectTrial.github++;
   const { data } = await githubGraphQL(
     env,
     budget,
@@ -265,6 +280,7 @@ async function forkPage(
     )
     .bind(...(name === OBL ? [ids] : [ids, name]))
     .all<Scan>();
+  measureRows(options.projectTrial, rows);
   const known = new Map(rows.results.map((row) => [row.github_id, row]));
   for (const fork of candidates) {
     const scan = known.get(fork.owner.databaseId!);
@@ -296,6 +312,7 @@ export async function syncForks(
   state: Map<string, unknown>,
   projects: string[] = [],
   deadline = 0,
+  trial?: TrialReading,
 ): Promise<boolean> {
   const db = env.DB;
   // Include pushes made during the ordinary walks. Freeze one cutoff for
@@ -308,6 +325,7 @@ export async function syncForks(
     signal: AbortSignal.timeout(8000),
     requireComplete: true,
   };
+  if (trial) trial.obl = "listing";
   const { pending, writes, upstream } = await forkPage(
     env,
     budget,
@@ -321,9 +339,20 @@ export async function syncForks(
       .prepare("DELETE FROM obl_fork_activity WHERE checked_at < ?")
       .bind(cutoff),
   );
+  if (trial) {
+    trial.oblPending = pending.length;
+    trial.obl = pending.length ? "deferred" : "quiet";
+  }
   for (const { fork, scan } of pending) {
     // Leave room for activity, a GraphQL read with one retry and the D1 batch.
     if (!budget.canAfford(4) || budget.rateRemaining <= 500) break;
+    if (trial)
+      trial.obl =
+        scan.pushed_at === fork.pushedAt
+          ? "follow-up"
+          : scan.pushed_at === ""
+            ? "retry"
+            : "read";
     let page;
     try {
       page = await readPushes(
@@ -337,6 +366,7 @@ export async function syncForks(
         timeNow,
       );
     } catch (error) {
+      if (trial) trial.failed = true;
       // A slow fork yields its turn but keeps its previous good reading.
       console.warn(JSON.stringify({ event: "fork_page_failed" }));
       if (error instanceof RateLimited) break;
@@ -386,13 +416,14 @@ export async function syncForks(
     !pending.length &&
     projects.length &&
     budget.canAfford(4) &&
+    Number.isFinite(budget.rateRemaining) &&
     budget.rateRemaining > 1000 &&
     Date.now() + 8000 < deadline
       ? nextProject(state, projects, timeNow)
       : null;
   if (turn) {
     writes.push(
-      db.prepare("DELETE FROM project_forks WHERE checked_at < ?").bind(cutoff),
+      pruneProjectForks(db, timeNow),
       db
         .prepare(
           `SELECT f.* FROM project_forks f JOIN contributors c USING (github_id)
@@ -404,15 +435,51 @@ export async function syncForks(
   }
   budget.spend();
   const results = await db.batch(writes);
-  if (!turn) return results.some((r) => r.results.length > 0);
+  if (trial) {
+    trial.oblMs = Date.now() - timeNow;
+    trial.quota = budget.rateRemaining;
+  }
+  if (!turn) {
+    if (trial) {
+      const row = results.at(-1)!.results[0] as
+        { last_push_at: string } | undefined;
+      if (row) trial.oblPushAgeMs = Date.now() - Date.parse(row.last_push_at);
+    }
+    return results.some((r) => r.results.length > 0);
+  }
   const job = results.at(-1)!.results[0] as unknown as Job | undefined;
-  await projectTurn(env, budget, state, turn, job, options.signal, timeNow);
+  const before = budget.spent,
+    started = Date.now();
+  if (trial) {
+    measureRows(trial, results.at(-2)!);
+    measureRows(trial, results.at(-1)!);
+    trial.task = job ? "verify" : "list";
+  }
+  try {
+    if (!options.signal.aborted && started < deadline)
+      await projectTurn(
+        env,
+        budget,
+        state,
+        turn,
+        job,
+        options.signal,
+        timeNow,
+        trial,
+      );
+  } finally {
+    if (trial) {
+      trial.projectMs = Date.now() - started;
+      trial.projectRequests = budget.spent - before;
+      trial.quota = budget.rateRemaining;
+    }
+  }
   // Extra projects ride the next normal cache refresh. They must never
   // invalidate an OBL cache or cause an extra full stats rebuild.
   return false;
 }
 
-// Only project names and deadlines go into public sync_state. Missing
+// Only project names and deadlines go into the private rotation. Missing
 // projects start immediately, and an OBL preemption never spends a turn.
 function nextProject(
   state: Map<string, unknown>,
@@ -442,6 +509,7 @@ function nextProject(
 }
 
 interface Job extends Scan {
+  last_push_at: string | null;
   repo: string;
   pending: string;
 }
@@ -458,9 +526,15 @@ async function projectTurn(
   job: Job | undefined,
   signal: AbortSignal,
   timeNow: number,
+  trial?: TrialReading,
 ) {
   const db = env.DB;
-  const options: Options = { signal, requireComplete: true, retry: false };
+  const options: Options = {
+    signal,
+    requireComplete: true,
+    retry: false,
+    projectTrial: trial,
+  };
   const now = new Date(timeNow).toISOString();
   if (job) {
     const { upstream, fork } = JSON.parse(job.pending) as {
@@ -481,16 +555,17 @@ async function projectTurn(
       );
     } catch (error) {
       budget.spend();
-      await db
+      const cleared = await db
         .prepare(
           "UPDATE project_forks SET pending=NULL WHERE repo=? AND github_id=?",
         )
         .bind(job.repo, job.github_id)
         .run();
+      measureRows(trial, cleared);
       throw error;
     }
     budget.spend();
-    await db
+    const verified = await db
       .prepare(
         `WITH eligible AS (
         SELECT MAX(json_extract(value,'$.at')) AS stamp FROM json_each(?1) p
@@ -500,7 +575,7 @@ async function projectTurn(
       UPDATE project_forks SET pending=NULL, fork_id=?4, pushed_at=?5, checked_at=?6, fingerprints=?7,
         last_push_at=CASE WHEN (SELECT stamp FROM eligible)>COALESCE(last_push_at,'')
           THEN (SELECT stamp FROM eligible) ELSE last_push_at END
-      WHERE repo=?2 AND github_id=?3`,
+      WHERE repo=?2 AND github_id=?3 RETURNING last_push_at`,
       )
       .bind(
         JSON.stringify(page.candidates),
@@ -511,7 +586,11 @@ async function projectTurn(
         now,
         page.fingerprints,
       )
-      .run();
+      .all<{ last_push_at: string | null }>();
+    measureRows(trial, verified);
+    const stamp = verified.results[0]?.last_push_at;
+    if (trial && stamp && stamp !== job.last_push_at)
+      trial.withinHour = Date.now() - Date.parse(stamp) < 3600000;
     return;
   }
 
@@ -521,7 +600,7 @@ async function projectTurn(
     page = await forkPage(env, budget, state, name, timeNow, options);
   } catch (error) {
     budget.spend();
-    await advance(db, 1).run();
+    measureRows(trial, await advance(db, 1).run());
     throw error;
   }
   const { upstream, pending, writes } = page;
@@ -546,7 +625,8 @@ async function projectTurn(
     );
   }
   budget.spend();
-  await db.batch(writes);
+  const queued = await db.batch(writes);
+  if (trial) for (const result of queued) measureRows(trial, result);
 }
 
 // Join on stable account id so a rename follows the existing identity.

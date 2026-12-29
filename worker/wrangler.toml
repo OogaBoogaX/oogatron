@@ -11,6 +11,8 @@ workers_dev = true
 OBL_FORK_ACTIVITY = "1"
 # Opt in only after checking #2019's cost and latency conditions.
 TOB_FORK_ACTIVITY = "0"
+# Optional one-shot UTC comparison. Any nonempty value blocks publication.
+TOB_FORK_SHADOW_START = ""
 
 [observability]
 enabled = true

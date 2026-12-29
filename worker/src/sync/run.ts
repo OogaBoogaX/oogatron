@@ -15,7 +15,8 @@ import {
 } from "./comments";
 import { ContributorResolver } from "./identity";
 import { RateLimited } from "./github";
-import { syncForks } from "./forks";
+import { pruneProjectForks, syncForks } from "./forks";
+import { publishProjects, trialWindow, trialReading } from "./fork-trial";
 import { refreshOneLogin } from "./logins";
 import type { RepoRef } from "./types";
 import type { SyncContext } from "./context";
@@ -100,6 +101,28 @@ export async function runSync(
   // Always leave at least 34 of the 40 subrequests for the normal rotation.
   const forks = trigger === "cron" && env.OBL_FORK_ACTIVITY === "1";
   const budget = new Budget(forks ? 34 : 40);
+  const window = forks ? trialWindow(env, Date.parse(now)) : undefined;
+  let trial = window && trialReading(window);
+  // Latch a failed trial off for this start time, across isolates and cron
+  // runs. Piggyback on the normal final write, including early failures.
+  const finish = async (statement: D1PreparedStatement, failed = false) => {
+    if (
+      trial &&
+      (failed ||
+        trial.failed ||
+        trial.obl === "skipped" ||
+        !Number.isFinite(trial.quota) ||
+        (trial.quota ?? 0) <= 1000 ||
+        Date.now() - Date.parse(now) >= 50000)
+    ) {
+      await db.batch([
+        statement,
+        syncStateUpsert(db, "*", "fork_trial_stop", env.TOB_FORK_SHADOW_START),
+      ]);
+    } else {
+      await statement.run();
+    }
+  };
   let ctx: SyncContext | undefined;
   let kind: SyncResult["kind"] = "incremental";
   let phase = "initializing";
@@ -197,6 +220,11 @@ export async function runSync(
 
     const repos = await activeRepos(ctx);
     const state = await loadSyncState(db);
+    if (
+      trial &&
+      state.get(stateKey("*", "fork_trial_stop")) === env.TOB_FORK_SHADOW_START
+    )
+      trial = undefined;
     kind = isBackfilling(state, repos) ? "backfill" : "incremental";
     phase = "syncing";
     await db
@@ -263,7 +291,8 @@ export async function runSync(
       try {
         // No extra work in front of fresh upstream activity or an OBL cache bump.
         const projects =
-          env.TOB_FORK_ACTIVITY === "1" &&
+          (publishProjects(env) ||
+            (trial?.shadow && budget.rateRemaining > 1000)) &&
           !ctx.eventsWritten &&
           !ctx.contributorsChanged
             ? repos
@@ -271,14 +300,27 @@ export async function runSync(
                 .filter((name) => name !== "oogaboogaland")
             : [];
         if (
-          await syncForks(env, extra, state, projects, Date.parse(now) + 50000)
+          await syncForks(
+            env,
+            extra,
+            state,
+            projects,
+            Math.min(Date.parse(now) + 50000, window?.until ?? Infinity),
+            trial,
+          )
         )
           ctx.contributorsChanged = 1;
       } catch {
+        if (trial) trial.failed = true;
         // An optional reading must never interrupt the org rollups or log
         // GitHub response bodies. Retry from the last complete page.
         console.warn(JSON.stringify({ event: "fork_sync_failed", runId }));
       }
+      if (trial)
+        trial.quota = Math.min(
+          budget.rateRemaining,
+          trial.quota ?? extra.rateRemaining,
+        );
       budget.spend(extra.spent);
     }
 
@@ -306,7 +348,17 @@ export async function runSync(
           );
           await bumpCacheGeneration(env);
         }
-        await syncStateUpsert(db, ROTATION_REPO, CHECKED_SOURCE, today).run();
+        const checked = syncStateUpsert(
+          db,
+          ROTATION_REPO,
+          CHECKED_SOURCE,
+          today,
+        );
+        // A short trial leaves private scan rows behind. Keep their original
+        // retention limit even with both project switches off.
+        if (state.has(stateKey("*", "fork_rotation")))
+          await db.batch([checked, pruneProjectForks(db, Date.parse(now))]);
+        else await checked.run();
       } catch (check) {
         console.error(
           JSON.stringify({
@@ -318,22 +370,24 @@ export async function runSync(
       }
     }
 
-    await db
-      .prepare(
-        "UPDATE sync_runs SET status = 'ok', finished_at = ?, detail = ? WHERE id = ?",
-      )
-      .bind(
-        new Date().toISOString(),
-        JSON.stringify({
-          trigger,
-          partial: !done,
-          repos: repos.length,
-          eventsWritten: ctx.eventsWritten,
-          budgetSpent: ctx.budget.spent,
-        }),
-        runId,
-      )
-      .run();
+    await finish(
+      db
+        .prepare(
+          "UPDATE sync_runs SET status = 'ok', finished_at = ?, detail = ? WHERE id = ?",
+        )
+        .bind(
+          new Date().toISOString(),
+          JSON.stringify({
+            trigger,
+            partial: !done,
+            repos: repos.length,
+            eventsWritten: ctx.eventsWritten,
+            budgetSpent: ctx.budget.spent,
+            forkTrial: trial,
+          }),
+          runId,
+        ),
+    );
 
     // The per-minute cron adds 1,440 rows a day; health reads only the newest.
     // The started_at range is served by idx_sync_runs_started.
@@ -387,24 +441,27 @@ export async function runSync(
         );
       }
     }
-    await db
-      .prepare(
-        "UPDATE sync_runs SET status = ?, finished_at = ?, detail = ? WHERE id = ?",
-      )
-      .bind(
-        status,
-        new Date().toISOString(),
-        JSON.stringify({
-          trigger,
-          phase,
-          partial: true,
-          error: message,
-          eventsWritten: ctx?.eventsWritten ?? 0,
-          budgetSpent: budget.spent,
-        }),
-        runId,
-      )
-      .run();
+    await finish(
+      db
+        .prepare(
+          "UPDATE sync_runs SET status = ?, finished_at = ?, detail = ? WHERE id = ?",
+        )
+        .bind(
+          status,
+          new Date().toISOString(),
+          JSON.stringify({
+            trigger,
+            phase,
+            partial: true,
+            error: message,
+            eventsWritten: ctx?.eventsWritten ?? 0,
+            budgetSpent: budget.spent,
+            forkTrial: trial,
+          }),
+          runId,
+        ),
+      true,
+    );
     if (status === "error") {
       console.error(
         JSON.stringify({ event: "sync_failed", runId, trigger, message }),

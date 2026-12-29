@@ -3,6 +3,7 @@ import { botFilter } from "../db/queries";
 import { COUNTED } from "../db/rollups";
 import { isoWeek } from "../util/isoweek";
 import { forkActivity } from "../sync/forks";
+import { publishProjects } from "../sync/fork-trial";
 import { json } from "./respond";
 
 interface ContributorRow {
@@ -572,7 +573,7 @@ export async function handleStatsV3(
   // An Ooga may work on a fork without ever contributing to upstream OBL.
   // Keep repository membership, eligibility, history and all tallies untouched.
   if (env.OBL_FORK_ACTIVITY === "1") {
-    const projects = env.TOB_FORK_ACTIVITY === "1";
+    const projects = publishProjects(env);
     const rows = await forkActivity(env.DB, projects);
     const obl = [],
       others = [];
@@ -584,4 +585,43 @@ export async function handleStatsV3(
     if (projects) stats.repo_fork_activity = others;
   }
   return json(stats, undefined, 3);
+}
+
+// Claim only one private serialization per active half hour across all edges.
+// The claim and the extra read are trial overhead. Only lengths and counts
+// leave this function. A failed sample must never change an HTTP response.
+export async function sampleProjectPayload(env: Env, block: number) {
+  try {
+    const start = env.TOB_FORK_SHADOW_START;
+    const claimed = await env.DB.prepare(
+      `INSERT INTO sync_state (repo,source,cursor,updated_at)
+       SELECT '*','fork_trial_sample',?1,?2 WHERE NOT EXISTS (
+         SELECT 1 FROM sync_state WHERE repo='*' AND source='fork_trial_stop' AND cursor=?3
+       )
+       ON CONFLICT(repo,source) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at
+       WHERE sync_state.cursor < excluded.cursor RETURNING 1`,
+    )
+      .bind(
+        JSON.stringify([start, block]),
+        new Date().toISOString(),
+        JSON.stringify(start),
+      )
+      .first();
+    if (!claimed) return;
+    const rows = await forkActivity(env.DB, true);
+    const extra = rows.filter((row) => row.repo);
+    const bytes =
+      new TextEncoder().encode(JSON.stringify({ repo_fork_activity: extra }))
+        .length - 1;
+    console.log(
+      JSON.stringify({
+        event: "fork_trial_payload",
+        block,
+        rows: extra.length,
+        bytes,
+      }),
+    );
+  } catch {
+    console.warn(JSON.stringify({ event: "fork_trial_sample_failed" }));
+  }
 }
